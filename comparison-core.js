@@ -25,8 +25,7 @@ function periodMetrics(rows){
   const data=rows.filter(row=>row.platform===platform);
   const latest=[...data].filter(row=>valid(row.star)).sort((a,b)=>String(b.stat_date).localeCompare(String(a.stat_date)))[0];
   result[prefix+'_star']=latest?Number(latest.star):null;
-  result[prefix+'_order_coupons']=total(data,'order_coupons');
-  result[prefix+'_verify_coupons']=total(data,'verify_coupons');
+  for(const key of ['exposure','visits','order_coupons','verify_coupons'])result[prefix+'_'+key]=total(data,key);
   result[prefix+'_new_reviews']=total(data,'new_reviews');
   result[prefix+'_good_reviews']=total(data,'new_good_reviews');
   result[prefix+'_bad_reviews']=total(data,'new_bad_reviews');
@@ -51,7 +50,8 @@ function snapshotMetrics(records){
 }
 const definitions=[
  ['等级 / 评分','grade','门店等级','等级','snapshot'],['等级 / 评分','shop_score','经营评分','分','snapshot'],
- ['流量数据','exposure','曝光人数','人'],['流量数据','visits','访问人数','人'],
+ ['流量数据','exposure','曝光人数','人'],['流量数据','dp_exposure','曝光人数 · 大众点评','人','platform-count'],['流量数据','mt_exposure','曝光人数 · 美团','人','platform-count'],
+ ['流量数据','visits','访问人数','人'],['流量数据','dp_visits','访问人数 · 大众点评','人','platform-count'],['流量数据','mt_visits','访问人数 · 美团','人','platform-count'],
  ['交易数据','order_coupons','下单券数','张'],['交易数据','dp_order_coupons','下单券数 · 大众点评','张','platform-count'],['交易数据','mt_order_coupons','下单券数 · 美团','张','platform-count'],['交易数据','verify_coupons','核销券数','张'],['交易数据','dp_verify_coupons','核销券数 · 大众点评','张','platform-count'],['交易数据','mt_verify_coupons','核销券数 · 美团','张','platform-count'],['交易数据','refund_coupons','退款券数','张'],
  ['转化参考','visit_rate','曝光 → 访问人数转化率','rate'],['转化参考','order_rate','访问 → 下单转化率（下单券数 / 访问人数）','rate'],['转化参考','coupon_verify_rate','核销 / 下单券数（累计比值）','rate'],
  ['优惠码','promo_pay_orders','优惠码支付订单','单'],

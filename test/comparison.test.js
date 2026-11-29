@@ -19,6 +19,12 @@ test('period comparison aggregates totals before ratios and uses latest valid pl
  const range=compareRangePeriods([...previous,...current],[result.previous_period,result.current_period]);
  assert.deepEqual(range.metrics.find(row=>row.key==='mt_order_coupons').values,[0,null]);
  assert.deepEqual(range.metrics.find(row=>row.key==='mt_verify_coupons').values,[0,null]);
+ for(const [key,values] of Object.entries({dp_exposure:[1000,1000],mt_exposure:[0,null],dp_visits:[140,200],mt_visits:[0,null]})){
+  assert.deepEqual([metrics[key].previous,metrics[key].current],values);
+  const row=range.metrics.find(row=>row.key===key);
+  assert.equal(row.unit,'人');
+  assert.deepEqual(row.values,values);
+ }
  // 新增评价与明细一致：按平台汇总并给出合计。
  assert.equal(metrics.new_reviews.previous,5);assert.equal(metrics.new_reviews.current,8);
  assert.equal(metrics.dp_new_reviews.previous,5);assert.equal(metrics.dp_new_reviews.current,8);
