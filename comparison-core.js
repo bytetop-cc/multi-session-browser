@@ -25,6 +25,7 @@ function periodMetrics(rows){
   const data=rows.filter(row=>row.platform===platform);
   const latest=[...data].filter(row=>valid(row.star)).sort((a,b)=>String(b.stat_date).localeCompare(String(a.stat_date)))[0];
   result[prefix+'_star']=latest?Number(latest.star):null;
+  result[prefix+'_order_coupons']=total(data,'order_coupons');
   result[prefix+'_new_reviews']=total(data,'new_reviews');
   result[prefix+'_good_reviews']=total(data,'new_good_reviews');
   result[prefix+'_bad_reviews']=total(data,'new_bad_reviews');
@@ -50,7 +51,7 @@ function snapshotMetrics(records){
 const definitions=[
  ['等级 / 评分','grade','门店等级','等级','snapshot'],['等级 / 评分','shop_score','经营评分','分','snapshot'],
  ['流量数据','exposure','曝光人数','人'],['流量数据','visits','访问人数','人'],
- ['交易数据','order_coupons','下单券数','张'],['交易数据','verify_coupons','核销券数','张'],['交易数据','refund_coupons','退款券数','张'],
+ ['交易数据','order_coupons','下单券数','张'],['交易数据','dp_order_coupons','下单券数 · 大众点评','张','platform-count'],['交易数据','mt_order_coupons','下单券数 · 美团','张','platform-count'],['交易数据','verify_coupons','核销券数','张'],['交易数据','refund_coupons','退款券数','张'],
  ['转化参考','visit_rate','曝光 → 访问人数转化率','rate'],['转化参考','order_rate','访问 → 下单转化率（下单券数 / 访问人数）','rate'],['转化参考','coupon_verify_rate','核销 / 下单券数（累计比值）','rate'],
  ['优惠码','promo_pay_orders','优惠码支付订单','单'],
  ['扫码','promo_scan_favorites','扫码收藏','次'],
@@ -68,7 +69,7 @@ function comparePeriods(previousRows,currentRows,previousPeriod,currentPeriod,gr
  metrics:definitions.map(([module,key,label,unit,kind])=>{const before=previous[key],after=current[key],numeric=typeof before==='number'&&typeof after==='number';return {key,module,label,unit,kind,previous:before,current:after,delta:numeric?after-before:null,change_rate:numeric&&before!==0?(after-before)/before:null}})};
 }
 function compareRangePeriods(rows,periods,growthRows=[]){
- const nullableKeys=new Set(definitions.filter(([module,,,,kind])=>kind==='snapshot'||module==='星级 / 评价').map(([,key])=>key));
+ const nullableKeys=new Set(definitions.filter(([module,,,,kind])=>kind==='snapshot'||kind==='platform-count'||module==='星级 / 评价').map(([,key])=>key));
  const values=periods.map(period=>{const selected=rows.filter(row=>row.stat_date>=period.start&&row.stat_date<=period.end),metrics={...periodMetrics(selected),...snapshotMetrics(growthRows.filter(row=>row.stat_date<=period.end))};return {period,observed_days:new Set(selected.map(row=>row.stat_date)).size,metrics:Object.fromEntries(Object.entries(metrics).map(([key,value])=>[key,nullableKeys.has(key)?value:value??0]))}});
  const lastPeriod=periods[periods.length-1];
  return {periods:values.map(item=>({...item.period,observed_days:item.observed_days})),growth_snapshot:lastPeriod?growthSnapshot(latestSnapshot(growthRows.filter(row=>row.stat_date<=lastPeriod.end))):null,metrics:definitions.map(([module,key,label,unit,kind])=>({key,module,label,unit,kind,values:values.map(item=>item.metrics[key])}))};

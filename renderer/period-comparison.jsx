@@ -8,7 +8,7 @@ const oneDecimal=value=>Number(value).toLocaleString('zh-CN',{minimumFractionDig
 const dateLabel=period=>!period?'--':period.start===period.end?period.start:`${period.start} 至 ${period.end}`;
 const modeLabels={daily:'日报',weekly:'周报',monthly:'月报'};
 function format(value,unit){if(value==null||value==='')return '--';if(unit==='等级')return String(value);return unit==='rate'?(value*100).toFixed(2)+'%':numeric(value)+(unit==='星'?' 星':' '+unit)}
-function ranged(comparison){if(comparison.periods)return comparison;return {...comparison,periods:[{...comparison.previous_period,observed_days:comparison.previous_observed_days},{...comparison.current_period,observed_days:comparison.current_observed_days}],metrics:comparison.metrics.map(row=>({...row,values:[row.previous??(row.kind==='snapshot'||row.module==='星级 / 评价'?null:0),row.current??(row.kind==='snapshot'||row.module==='星级 / 评价'?null:0)]})),shop_name:comparison.shop_name,mode:comparison.mode,growth_snapshot:comparison.growth_snapshot}}
+function ranged(comparison){if(comparison.periods)return comparison;return {...comparison,periods:[{...comparison.previous_period,observed_days:comparison.previous_observed_days},{...comparison.current_period,observed_days:comparison.current_observed_days}],metrics:comparison.metrics.map(row=>({...row,values:[row.previous??(row.kind==='snapshot'||row.kind==='platform-count'||row.module==='星级 / 评价'?null:0),row.current??(row.kind==='snapshot'||row.kind==='platform-count'||row.module==='星级 / 评价'?null:0)]})),shop_name:comparison.shop_name,mode:comparison.mode,growth_snapshot:comparison.growth_snapshot}}
 // 高低好坏方向：绿色=变好，红色=变坏，灰色=中性或持平。
 const higherIsBetter=new Set(['exposure','visits','order_coupons','verify_coupons','visit_rate','order_rate','coupon_verify_rate','good_review_rate','promo_pay_orders','promo_scan_favorites','booking_total','booking_consumed','dp_star','mt_star','dp_good_reviews','mt_good_reviews','good_reviews']);
 const lowerIsBetter=new Set(['refund_coupons','booking_refunded','dp_bad_reviews','mt_bad_reviews','bad_reviews']);
@@ -38,23 +38,34 @@ function ScoreRing({value}){
  return <div className="co-score"><svg viewBox="0 0 142 142" role="img" aria-label={score==null?'暂无经营评分':`经营评分 ${numeric(score)} 分`}><circle cx="71" cy="71" r={radius} fill="none" stroke="#ece8e4" strokeWidth="15"/>{score!=null&&<circle cx="71" cy="71" r={radius} fill="none" stroke="#a51f1f" strokeWidth="15" strokeLinecap="round" strokeDasharray={`${circumference*pct/100} ${circumference}`} transform="rotate(-90 71 71)"/>}<text x="71" y="70" textAnchor="middle" className="co-score-value">{score==null?'--':numeric(score)}</text><text x="71" y="92" textAnchor="middle" className="co-score-title">经营评分</text></svg><span className="co-score-note">{score==null?'暂无评分':'距满分 '+numeric(Math.max(0,100-score))+' 分'}</span></div>;
 }
 const FUNNEL_STAGES=[['verify_coupons','核销','张'],['order_coupons','下单','张'],['visits','访问','人'],['exposure','曝光','人']];
-const FUNNEL_WIDTHS=[54,66,82,100];
+const FUNNEL_INSETS=[7,5,2.5,0];
+const ORDER_PLATFORMS=[['dp_order_coupons','大众点评','dianping'],['mt_order_coupons','美团','meituan']];
+function FunnelPeriod({valueAt,metric,unit,period,side}){
+ const isOrder=metric==='order_coupons';
+ const value=valueAt(metric,period);
+ return <div className={`co-funnel-cell is-${side}`}>
+  <div className="co-funnel-total">{isOrder&&<span>合计</span>}<b>{value==null?'--':numeric(value)}</b>{value!=null&&<span>{unit}</span>}</div>
+  {isOrder&&<div className="co-funnel-platforms">{ORDER_PLATFORMS.map(([key,name,icon])=>(
+   <div key={key}><img src={`report-assets/${icon}-icon.png`} width="22" height="22" alt={name}/><strong>{format(valueAt(key,period),unit)}</strong></div>
+  ))}</div>}
+ </div>;
+}
 function FunnelOverview({valueAt,before,last}){
- return <div className="co-funnel">{FUNNEL_STAGES.map(([key,label,unit],index)=>{
-  const previous=valueAt(key,before),current=valueAt(key,last);
-  const total=(previous??0)+(current??0);
-  const previousShare=total>0?(previous??0)/total*100:null;
-  return <div className="co-funnel-row" key={key}>
-   <span className="co-funnel-label">{label}</span>
-   <div className="co-funnel-track">
-    <div className="co-funnel-shape" aria-hidden="true" style={{
-     width:FUNNEL_WIDTHS[index]+'%',
-     ...(previousShare==null?{}:{'--co-funnel-previous-share':previousShare+'%'})
-    }}/>
-    <span className="co-funnel-values">{format(previous,unit)} → {format(current,unit)}</span>
+ return <div className="co-funnel">
+  <div className="co-funnel-row">
+   <div/>
+   <div className="co-funnel-columns co-funnel-periods"><span>上期累计</span><span>本期累计</span></div>
+  </div>
+  {FUNNEL_STAGES.map(([key,label,unit],index)=>(
+   <div className="co-funnel-row" key={key}>
+    <span className="co-funnel-label">{label}</span>
+    <div className={`co-funnel-columns${key==='order_coupons'?' is-order':''}`} style={{marginInline:FUNNEL_INSETS[index]+'%'}}>
+     <FunnelPeriod valueAt={valueAt} metric={key} unit={unit} period={before} side="previous"/>
+     <FunnelPeriod valueAt={valueAt} metric={key} unit={unit} period={last} side="current"/>
+    </div>
    </div>
-  </div>;
- })}</div>;
+  ))}
+ </div>;
 }
 const CONVERSION_ROWS=[['visit_rate','曝光→访问'],['order_rate','访问→下单'],['coupon_verify_rate','核销/下单'],['good_review_rate','好评率']];
 function ConversionList({valueAt,before,last}){
@@ -107,7 +118,7 @@ export function ComparisonOverview({comparison}){
    </div></section>
   </div>
   <div className="co-grid co-grid-bottom">
-   <section className="co-section"><h4>流量 → 交易漏斗</h4><FunnelOverview valueAt={valueAt} before={before} last={last}/><p className="co-caption">浅色为上期累计，深色为本期累计</p></section>
+   <section className="co-section"><h4>流量 → 交易漏斗</h4><FunnelOverview valueAt={valueAt} before={before} last={last}/></section>
    <section className="co-section"><h4>关键转化对比</h4><ConversionList valueAt={valueAt} before={before} last={last}/></section>
    <section className="co-section"><h4>评价与口碑</h4><ReputationCards items={reputation}/></section>
   </div>
@@ -146,6 +157,6 @@ function ComparisonTable({comparison,print=false}){
  const observed=comparison.periods.map(period=>`${dateLabel(period)} 已同步 ${period.observed_days} 天`).join('；');
  const changeNote=last>=1?`变化列对比最后两个时段：${dateLabel(comparison.periods[last-1])} → ${dateLabel(comparison.periods[last])}，箭头表示升降，颜色表示好坏，变坏的行整行标红。`:'';
  const rowEffect=row=>{if(row.unit==='等级')return null;const before=row.values[last-1]??null,after=row.values[last]??null;return before==null||after==null?null:metricEffect(row.key,after-before)};
- return <div className="period-comparison"><Table bordered size="small" rowKey="key" rowClassName={row=>rowEffect(row)==='bad'?'comparison-row-danger':''} columns={columns} dataSource={rows} pagination={false} scroll={print?undefined:{x:356+comparison.periods.length*190+230}}/><Typography.Paragraph type="secondary" className="comparison-note">{observed}。{changeNote}未同步的评价和星级显示为 --，其他未同步指标按 0 展示；转化率按各时段总量计算；星级取时段内最近一次有效记录；等级与评分取时段结束前最近一条快照（周/月即当周、当月最后一条）。</Typography.Paragraph></div>;
+ return <div className="period-comparison"><Table bordered size="small" rowKey="key" rowClassName={row=>rowEffect(row)==='bad'?'comparison-row-danger':''} columns={columns} dataSource={rows} pagination={false} scroll={print?undefined:{x:356+comparison.periods.length*190+230}}/><Typography.Paragraph type="secondary" className="comparison-note">{observed}。{changeNote}未同步的平台下单券数、评价和星级显示为 --，其他未同步指标按 0 展示；转化率按各时段总量计算；星级取时段内最近一次有效记录；等级与评分取时段结束前最近一条快照（周/月即当周、当月最后一条）。</Typography.Paragraph></div>;
 }
 
