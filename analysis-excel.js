@@ -12,7 +12,7 @@ const palette = {
   title:'FF1F2937', subtle:'FF64748B', muted:'FF94A3B8', good:'FF389E0D', bad:'FFCF1322', neutral:'FF64748B'
 };
 // 与页面 ComparisonTable 一致：绿色=变好，红色=变坏，灰色=中性或持平。
-const higherIsBetter = new Set(['exposure','visits','order_coupons','verify_coupons','visit_rate','order_rate','coupon_verify_rate','good_review_rate','promo_pay_orders','promo_scan_favorites','booking_total','booking_consumed','dp_star','mt_star','dp_good_reviews','mt_good_reviews','good_reviews']);
+const higherIsBetter = new Set(['exposure','visits','order_coupons','verify_coupons','dp_order_coupons','mt_order_coupons','dp_verify_coupons','mt_verify_coupons','visit_rate','order_rate','coupon_verify_rate','good_review_rate','promo_pay_orders','promo_scan_favorites','booking_total','booking_consumed','dp_star','mt_star','dp_good_reviews','mt_good_reviews','good_reviews']);
 const lowerIsBetter = new Set(['refund_coupons','booking_refunded','dp_bad_reviews','mt_bad_reviews','bad_reviews']);
 function metricEffect(key, delta) {
   if (delta == null || Math.abs(delta) < 1e-10) return 'flat';

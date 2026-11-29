@@ -10,7 +10,7 @@ const modeLabels={daily:'日报',weekly:'周报',monthly:'月报'};
 function format(value,unit){if(value==null||value==='')return '--';if(unit==='等级')return String(value);return unit==='rate'?(value*100).toFixed(2)+'%':numeric(value)+(unit==='星'?' 星':' '+unit)}
 function ranged(comparison){if(comparison.periods)return comparison;return {...comparison,periods:[{...comparison.previous_period,observed_days:comparison.previous_observed_days},{...comparison.current_period,observed_days:comparison.current_observed_days}],metrics:comparison.metrics.map(row=>({...row,values:[row.previous??(row.kind==='snapshot'||row.kind==='platform-count'||row.module==='星级 / 评价'?null:0),row.current??(row.kind==='snapshot'||row.kind==='platform-count'||row.module==='星级 / 评价'?null:0)]})),shop_name:comparison.shop_name,mode:comparison.mode,growth_snapshot:comparison.growth_snapshot}}
 // 高低好坏方向：绿色=变好，红色=变坏，灰色=中性或持平。
-const higherIsBetter=new Set(['exposure','visits','order_coupons','verify_coupons','visit_rate','order_rate','coupon_verify_rate','good_review_rate','promo_pay_orders','promo_scan_favorites','booking_total','booking_consumed','dp_star','mt_star','dp_good_reviews','mt_good_reviews','good_reviews']);
+const higherIsBetter=new Set(['exposure','visits','order_coupons','verify_coupons','dp_order_coupons','mt_order_coupons','dp_verify_coupons','mt_verify_coupons','visit_rate','order_rate','coupon_verify_rate','good_review_rate','promo_pay_orders','promo_scan_favorites','booking_total','booking_consumed','dp_star','mt_star','dp_good_reviews','mt_good_reviews','good_reviews']);
 const lowerIsBetter=new Set(['refund_coupons','booking_refunded','dp_bad_reviews','mt_bad_reviews','bad_reviews']);
 function metricEffect(key,delta){
  if(delta==null||Math.abs(delta)<1e-10)return 'flat';
@@ -39,13 +39,15 @@ function ScoreRing({value}){
 }
 const FUNNEL_STAGES=[['verify_coupons','核销','张'],['order_coupons','下单','张'],['visits','访问','人'],['exposure','曝光','人']];
 const FUNNEL_INSETS=[7,5,2.5,0];
-const ORDER_PLATFORMS=[['dp_order_coupons','大众点评','dianping'],['mt_order_coupons','美团','meituan']];
-function FunnelPeriod({valueAt,metric,unit,period,side}){
- const isOrder=metric==='order_coupons';
+const FUNNEL_PLATFORMS={
+ order_coupons:[['dp_order_coupons','大众点评','dianping'],['mt_order_coupons','美团','meituan']],
+ verify_coupons:[['dp_verify_coupons','大众点评','dianping'],['mt_verify_coupons','美团','meituan']]
+};
+function FunnelPeriod({valueAt,metric,unit,period,side,platforms}){
  const value=valueAt(metric,period);
  return <div className={`co-funnel-cell is-${side}`}>
-  <div className="co-funnel-total">{isOrder&&<span>合计</span>}<b>{value==null?'--':numeric(value)}</b>{value!=null&&<span>{unit}</span>}</div>
-  {isOrder&&<div className="co-funnel-platforms">{ORDER_PLATFORMS.map(([key,name,icon])=>(
+  <div className="co-funnel-total">{platforms&&<span>合计</span>}<b>{value==null?'--':numeric(value)}</b>{value!=null&&<span>{unit}</span>}</div>
+  {platforms&&<div className="co-funnel-platforms">{platforms.map(([key,name,icon])=>(
    <div key={key}><img src={`report-assets/${icon}-icon.png`} width="22" height="22" alt={name}/><strong>{format(valueAt(key,period),unit)}</strong></div>
   ))}</div>}
  </div>;
@@ -59,9 +61,9 @@ function FunnelOverview({valueAt,before,last}){
   {FUNNEL_STAGES.map(([key,label,unit],index)=>(
    <div className="co-funnel-row" key={key}>
     <span className="co-funnel-label">{label}</span>
-    <div className={`co-funnel-columns${key==='order_coupons'?' is-order':''}`} style={{marginInline:FUNNEL_INSETS[index]+'%'}}>
-     <FunnelPeriod valueAt={valueAt} metric={key} unit={unit} period={before} side="previous"/>
-     <FunnelPeriod valueAt={valueAt} metric={key} unit={unit} period={last} side="current"/>
+    <div className={`co-funnel-columns${FUNNEL_PLATFORMS[key]?' is-split':''}`} style={{marginInline:FUNNEL_INSETS[index]+'%'}}>
+     <FunnelPeriod valueAt={valueAt} metric={key} unit={unit} period={before} side="previous" platforms={FUNNEL_PLATFORMS[key]}/>
+     <FunnelPeriod valueAt={valueAt} metric={key} unit={unit} period={last} side="current" platforms={FUNNEL_PLATFORMS[key]}/>
     </div>
    </div>
   ))}
