@@ -39,12 +39,12 @@ function ScoreRing({value}){
 }
 const FUNNEL_STAGES=[['verify_coupons','核销','张'],['order_coupons','下单','张'],['visits','访问','人'],['exposure','曝光','人']];
 const FUNNEL_INSETS=[7,5,2.5,0];
-const FUNNEL_PLATFORMS=[['dp','大众点评','dianping'],['mt','美团','meituan']];
+const OVERVIEW_PLATFORMS=[['dp','大众点评','dianping'],['mt','美团','meituan']];
 function FunnelPeriod({valueAt,metric,unit,period,side}){
  const value=valueAt(metric,period);
  return <div className={`co-funnel-cell is-${side}`}>
   <div className="co-funnel-total"><span>合计</span><b>{value==null?'—':numeric(value)}</b><span>{unit}</span></div>
-  <div className="co-funnel-platforms">{FUNNEL_PLATFORMS.map(([prefix,name,icon])=>{
+  <div className="co-funnel-platforms">{OVERVIEW_PLATFORMS.map(([prefix,name,icon])=>{
    const count=valueAt(`${prefix}_${metric}`,period);
    return <div key={prefix}><img src={`report-assets/${icon}-icon.png`} width="16" height="16" alt={name}/><strong>{count==null?'—':numeric(count)}<small>{unit}</small></strong></div>;
   })}</div>
@@ -79,8 +79,22 @@ function ReputationCards({items}){
   const before=item.before,after=item.after;
   const delta=before==null||after==null?null:Number(after)-Number(before),effect=overviewEffect(item.key,delta);
   const change=delta==null?'--':Math.abs(delta)<1e-10?'持平':item.unit==='星'?(delta>0?'↑':'↓')+oneDecimal(Math.abs(delta))+' 星':`${delta>0?'+':''}${numeric(delta)} ${item.unit}${before===0?'':' / '+(delta>0?'+':'')+oneDecimal(delta/Math.abs(before)*100)+'%'}`;
-  return <article className="co-reputation-card" key={item.key}><span className="co-reputation-label">{item.label}</span><strong className="co-reputation-value">{format(before,item.unit)} <i>→</i> {format(after,item.unit)}</strong><span className={`co-delta is-${effect}`}><i/>{change}</span></article>;
- })}</div>;
+  const platforms=item.platforms;
+  return <article key={item.key} className={platforms?'co-reputation-card co-reputation-card-reviews':'co-reputation-card'}>
+   <span className="co-reputation-label">{item.label}</span>
+   <strong className="co-reputation-value">{format(before,item.unit)} <i>→</i> {format(after,item.unit)}</strong>
+   <span className={`co-delta is-${effect}`}><i/>{change}</span>
+   {platforms&&<div className="co-reputation-platforms" role="group" aria-label={`${item.label}平台明细，上期至本期`}>
+    {platforms.map(platform=>(
+     <div key={platform.key} className="co-reputation-platform">
+      <img src={`report-assets/${platform.icon}-icon.png`} width="15" height="15" alt={platform.label}/>
+      <strong>{platform.before==null?'—':numeric(platform.before)} → {platform.after==null?'—':numeric(platform.after)} 条</strong>
+     </div>
+    ))}
+   </div>}
+  </article>;
+ })}
+ </div>;
 }
 export function ComparisonOverview({comparison}){
  if(!comparison)return null;
@@ -94,7 +108,14 @@ export function ComparisonOverview({comparison}){
   ['promo_pay_orders','优惠码订单','单'],['promo_scan_favorites','扫码收藏','次'],['call_total','虚拟话单','条'],
   ['booking_total','预订订单','单'],['booking_consumed','预订已消费','单'],['booking_refunded','预订已退款','单']
  ]);
- const reputation=[...collect([['new_reviews','新增评价合计','条'],['bad_reviews','新增差评','条']]),...collect([['dp_star','大众点评星级','星'],['mt_star','美团星级','星']])];
+ const reviewTotals=collect([['new_reviews','新增评价合计','条'],['bad_reviews','新增差评','条']]).map(item=>({
+  ...item,
+  platforms:OVERVIEW_PLATFORMS.map(([prefix,label,icon])=>{
+   const key=`${prefix}_${item.key}`;
+   return {key,label,icon,before:valueAt(key,before),after:valueAt(key,last)};
+  })
+ }));
+ const reputation=[...reviewTotals,...collect([['dp_star','大众点评星级','星'],['mt_star','美团星级','星']])];
  const grade=valueAt('grade',last)||data.growth_snapshot?.grade_name||null,score=valueAt('shop_score',last)??data.growth_snapshot?.score??null,syncDate=data.growth_snapshot?.stat_date||'';
  return <section className="comparison-overview" aria-label="对比总览">
   <header className="co-head">

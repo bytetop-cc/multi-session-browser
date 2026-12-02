@@ -80,3 +80,9 @@ body[data-page=overview-image]{background:#f4f4f5}.overview-image-page{width:139
  .co-funnel-columns{margin-inline:0}
  .co-funnel-platforms img{width:14px;height:14px}
 }
+
+.co-reputation-card-reviews{min-height:117px;padding:11px 10px 6px;gap:6px}
+.co-reputation-card-reviews .co-reputation-value{font-size:clamp(15px,3.6vw,22px);line-height:1.2}
+.co-reputation-platforms{display:flex;flex-direction:column;gap:4px;margin-top:2px;font-size:12px;line-height:1.25;color:#4c3432;font-variant-numeric:tabular-nums}
+.co-reputation-platform{display:flex;align-items:center;gap:4px;white-space:nowrap}
+.co-reputation-platform img{display:block;flex:none;border-radius:3px}
