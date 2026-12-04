@@ -70,3 +70,25 @@ test('review comparisons distinguish missing values from recorded zeros',()=>{
  assert.deepEqual(metrics.mt_new_reviews,[null,0,4]);
  assert.deepEqual(metrics.dp_new_reviews,[null,null,2]);
 });
+test('new/old customers and consultation aggregate across platforms and keep missing data null',()=>{
+ const periods=[{start:'2026-11-01',end:'2026-11-01'},{start:'2026-11-02',end:'2026-11-03'}];
+ const rows=[
+  {stat_date:'2026-11-01',platform:'点评',new_buy_uv:2,new_buy_cnt:3,new_buy_amount_actual:100,old_buy_uv:1,old_buy_cnt:2,old_buy_amount_actual:80,ask_user_cnt:5,avg_reply_duration:'12秒'},
+  {stat_date:'2026-11-01',platform:'美团',new_buy_uv:1,new_buy_cnt:1,new_buy_amount_actual:50,old_buy_uv:3,old_buy_cnt:4,old_buy_amount_actual:160,ask_user_cnt:2,avg_reply_duration:'10.5秒'},
+  {stat_date:'2026-11-02',platform:'点评',new_buy_uv:0,new_buy_cnt:0,new_buy_amount_actual:0,ask_user_cnt:1,avg_reply_duration:'1分30秒'},
+  {stat_date:'2026-11-03',platform:'美团',ask_user_cnt:4,avg_reply_duration:'--'}
+ ];
+ const metrics=Object.fromEntries(compareRangePeriods(rows,periods).metrics.map(metric=>[metric.key,metric.values]));
+ assert.deepEqual(metrics.new_buy_uv,[3,0]);
+ assert.deepEqual(metrics.new_buy_cnt,[4,0]);
+ assert.deepEqual(metrics.new_buy_amount_actual,[150,0]);
+ assert.deepEqual(metrics.old_buy_uv,[4,null]);
+ assert.deepEqual(metrics.old_buy_cnt,[6,null]);
+ assert.deepEqual(metrics.old_buy_amount_actual,[240,null]);
+ assert.deepEqual(metrics.ask_user_cnt,[7,5]);
+ assert.ok(Math.abs(metrics.avg_reply_duration[0]-81/7)<1e-10);
+ assert.equal(metrics.avg_reply_duration[1],90);
+ const empty=Object.fromEntries(compareRangePeriods([{stat_date:'2026-11-01',platform:'美团',exposure:10}],periods).metrics.map(metric=>[metric.key,metric.values]));
+ assert.deepEqual(empty.new_buy_uv,[null,null]);
+ assert.deepEqual(empty.avg_reply_duration,[null,null]);
+});
