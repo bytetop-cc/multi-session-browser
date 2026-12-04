@@ -142,8 +142,8 @@ function createAnalysisService({ db, safeStorage }) {
     for (const row of rows) {
       const body = readOverview(row).find(item => item?.componentId === 'imSummaryPC')?.body;
       const consultation = Array.isArray(body) ? body : [];
-      row.ask_user_cnt=consultation.find(it=>it?.variable==='ask_user_cnt')?.value ?? null
-      row.avg_reply_duration=consultation.find(it=>it?.variable==='avg_reply_duration')?.value ?? null
+      row.ask_user_cnt=consultation.find(it=>it?.variable==='ask_user_cnt')?.value ?? row.ask_user_cnt ?? null
+      row.avg_reply_duration=consultation.find(it=>it?.variable==='avg_reply_duration')?.value ?? row.avg_reply_duration ?? null
     }
     const selected = rows.filter(r=>r.stat_date>=current.start && r.stat_date<=current.end)
     const memberIds = [...new Set(db.prepare(`SELECT DISTINCT shop_id FROM daily_metrics WHERE shop_name IN (${marks}) AND shop_id IS NOT NULL AND shop_id <> ''`).all(...group.shops).map(r=>r.shop_id))]

@@ -950,6 +950,49 @@ let isRangeSyncing = false;
 let isSingleSyncing = false;
 let abortRangeSync = false;
 
+// 新老客分析：按门店、平台、单日读取新客/老客下单人数、券数、原价金额和实付金额。
+// 部分门店/平台没有该接口权限，失败时静默保留已有值，不影响主经营数据同步。
+async function fetchNewOldCustomerMetrics(tab, shopId, platformVal, dateParam) {
+  const query = new URLSearchParams({ source: '1', device: 'pc', pageType: 'v5Trade',
+    date: dateParam, shopIds: String(shopId), platform: String(platformVal),
+    yodaReady: 'h5', csecplatform: '4', csecversion: '4.3.0' }).toString();
+  const script = '(async () => { try {' +
+    'const res = await fetch(' + JSON.stringify('/gateway/adviser/data?' + query) +
+    ",{credentials:'include',signal:AbortSignal.timeout(15000)});" +
+    "if (!res.ok) return {_syncError:'HTTP '+res.status};" +
+    'const json = await res.json();' +
+    'if (json.success !== true || Number(json.code) !== 200) ' +
+    "return {_syncError:'业务码 '+String(json.code)+'：'+String(json.msg||json.message||'新老客分析返回异常').slice(0,240)};" +
+    "return json; } catch(e) {return {_syncError:e.name+': '+e.message};} })()";
+  let response;
+  try {
+    response = await tab.view.webContents.executeJavaScript(script);
+  } catch (error) {
+    return { error: error.message };
+  }
+  if (!response || response._syncError) return { error: response?._syncError || '未返回结果' };
+  const table = (response.data || []).find(component =>
+    component?.componentId === 'newAndOldUserTable' || component?.uniqueMarker === 'newAndOldUserTable');
+  if (!table) return { error: '未返回新老客分析组件' };
+  const rows = Array.isArray(table.body?.tr) ? table.body.tr : [];
+  const read = row => {
+    const num = value => {
+      if (value == null || String(value).trim() === '' || String(value).trim() === '--') return 0;
+      const parsed = Number(String(value).replace(/,/g, ''));
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    return { uv: num(row?.buy_uv_sum), cnt: num(row?.buy_cnt_sum),
+      amount: num(row?.buy_amt_sum), actual: num(row?.buy_amt_no_shop_share_sum) };
+  };
+  const newRow = rows.find(row => Number(row.userType) === 1 || row.userName === '新客');
+  const oldRow = rows.find(row => Number(row.userType) === 2 || row.userName === '老客');
+  const fresh = read(newRow), old = read(oldRow);
+  return { metrics: {
+    new_buy_uv: fresh.uv, new_buy_cnt: fresh.cnt, new_buy_amount: fresh.amount, new_buy_amount_actual: fresh.actual,
+    old_buy_uv: old.uv, old_buy_cnt: old.cnt, old_buy_amount: old.amount, old_buy_amount_actual: old.actual
+  } };
+}
+
 async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
 
   if (!tab) {
@@ -1241,6 +1284,15 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('task-progress-update', { tabId: tab.id, mode: 'analysis', text: `📡 [${item.api.shopName}] 拉取${platformName} (${dateStr}) 经营数据...` });
       console.log(`[数据分析] 正在拉取门店 [${displayName}] 平台: ${platformName} 日期: ${dateStr} (shopId: ${shopId})`);
 
+      let customerMetrics = {};
+      if (!abortRangeSync) {
+        const customer = await fetchNewOldCustomerMetrics(tab, shopId, platformVal, dateParam);
+        customerMetrics = customer.metrics || {};
+        if (customer.error && !/noRightsShop|无门店权限|无权限|401|未返回新老客分析组件/i.test(customer.error)) {
+          console.warn(`[数据分析] ${displayName} (${platformName}) 新老客分析未获取:`, customer.error);
+        }
+      }
+
       const requestBody = `source=1&device=pc&date=${encodeURIComponent(dateParam)}&platform=${platformVal}&pageType=v5Home&optionType=v5Home&shopIds=${shopId}`;
 
       let mdaData = null;
@@ -1249,14 +1301,17 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
       const overviewScript = `
           (async function() {
             try {
-              const res = await fetch('/mda/v5/overview', {
+              const res = await fetch('/mda/v5/overview?yodaReady=h5&csecplatform=4&csecversion=4.3.0', {
                 method: 'POST', credentials:'include', signal: AbortSignal.timeout(15000),
                 headers: {
                   'Content-Type': 'application/x-www-form-urlencoded'
                 },
                 body: ${JSON.stringify(requestBody)}
               });
-              if (res.status === 401) return {_permissionDenied:true};
+              if (res.status === 401) {
+                const text = await res.text().catch(() => '');
+                return {_permissionDenied:true, _statusText:String(text||'').slice(0,500)};
+              }
               const text=await res.text();
               let json;try{json=JSON.parse(text)}catch(_){return {_syncError:'HTTP '+res.status+'，返回非 JSON（可能是跳转、拦截或页面响应）'}};
               const message=String(json?.message||json?.msg||json?.error?.message||'').slice(0,240);
@@ -1279,6 +1334,9 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
         if(overviewAttempt===0) await new Promise(r=>setTimeout(r,1500));
       }
 
+      const overviewDeniedReason = overviewResponse?._permissionDenied && overviewResponse._statusText ? String(overviewResponse._statusText) : '';
+      const overviewHint = overviewDeniedReason ? `（overview 401：${overviewDeniedReason.slice(0,200)}）` : '';
+      if (overviewDeniedReason) console.warn(`[数据分析] ${displayName} (${platformName}) overview 401:`, overviewDeniedReason.slice(0,500));
       const prefersSimpleBoard = metricService.getLatestDetailEndpoint?.(shopId, platformName) === '/gateway/adviser/data';
       if (overviewResponse?._permissionDenied || (prefersSimpleBoard && (!overviewResponse || overviewResponse._syncError))) {
         const endpoint = '/gateway/adviser/data';
@@ -1341,7 +1399,7 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
               metricService.saveDetails({ shopId, shopName: displayName, platform: platformName,
                 date: dateStr, requestBody: simpleQuery, response: simple, endpoint });
               metricService.upsert({ shop_id: String(shopId), shop_name: displayName,
-                platform: platformName, stat_date: dateStr, ...metrics }, { preserveMissing: true });
+                platform: platformName, stat_date: dateStr, ...metrics, ...customerMetrics }, { preserveMissing: true });
               successCount++;
               simpleBoardCount++;
               simpleSaved = true;
@@ -1357,7 +1415,7 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
           if (/noRightsShop|无门店权限/i.test(simpleFailure)) {
             addSyncError('[' + displayName + ' · ' + platformName + '] 简版看板无门店权限，未同步该平台（可稍后重试）', endpoint);
           } else {
-            addSyncError('[' + displayName + ' · ' + platformName + '] 简版看板同步失败：' + (simpleFailure || '未返回结果') + '，保留已有记录', endpoint);
+            addSyncError('[' + displayName + ' · ' + platformName + '] 简版看板同步失败：' + (simpleFailure || '未返回结果') + overviewHint + '，保留已有记录', endpoint);
           }
         }
         continue;
@@ -1398,6 +1456,8 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
       let newReviews = null;
       let newBadReviews = 0;
       let badReplyRate = 0;
+      let askUserCnt;
+      let avgReplyDuration;
 
       for (const component of mdaData) {
         if (!component) continue;
@@ -1466,6 +1526,20 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
             star = val;
           }
         }
+
+        // 6. 在线咨询分析 (imSummaryPC)：人数保留整数，响应时长保留接口原值（如 14.7秒）。
+        if (component.componentId === 'imSummaryPC' && Array.isArray(body)) {
+          for (const it of body) {
+            if (it.variable === 'ask_user_cnt') {
+              const raw = String(it.value ?? '').trim().replace(/,/g, '');
+              askUserCnt = /^\d+$/.test(raw) ? Number(raw) : null;
+            }
+            if (it.variable === 'avg_reply_duration') {
+              const raw = String(it.value ?? '').trim();
+              avgReplyDuration = !raw || raw === '--' ? null : raw;
+            }
+          }
+        }
       }
 
       // 保存到本地 SQLite 数据库
@@ -1486,8 +1560,11 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
           star,
           new_reviews: newReviews,
           new_bad_reviews: newBadReviews,
-          bad_reply_rate: badReplyRate
-        });
+          bad_reply_rate: badReplyRate,
+          ...(askUserCnt !== undefined ? { ask_user_cnt: askUserCnt } : {}),
+          ...(avgReplyDuration !== undefined ? { avg_reply_duration: avgReplyDuration } : {}),
+          ...customerMetrics
+        }, { preserveMissing: true });
         successCount++;
         console.log(`[数据分析] [${displayName}] [${platformName}] (${dateStr}) 经营数据已成功保存至本地数据库`);
       } catch (dbErr) {

@@ -62,7 +62,7 @@ function endpoint(value) {
   return url.toString()
 }
 function analysisRequestBody({ model, reasoningEffort, prompt, snapshot }) {
-  const platformKeys=['shop_name','stat_date','platform','exposure','visits','orders','order_coupons','order_amount','verify_uv','verify_coupons','verify_amount','refund_coupons','refund_amount','star','new_reviews','new_good_reviews','new_bad_reviews','bad_reply_rate','ask_user_cnt','avg_reply_duration']
+  const platformKeys=['shop_name','stat_date','platform','exposure','visits','orders','order_coupons','order_amount','verify_uv','verify_coupons','verify_amount','refund_coupons','refund_amount','star','new_reviews','new_good_reviews','new_bad_reviews','bad_reply_rate','ask_user_cnt','avg_reply_duration','new_buy_uv','new_buy_cnt','new_buy_amount','new_buy_amount_actual','old_buy_uv','old_buy_cnt','old_buy_amount','old_buy_amount_actual']
   const shopKeys=['promo_pay_orders','promo_pay_amount','promo_verify_amount','promo_scan_users','promo_scan_favorites','promo_scan_reviews','call_total','booking_total','booking_consumed','booking_refunded','booking_pending']
   const rows=Array.isArray(snapshot.details)?snapshot.details.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)):[]
   const pick=(row,keys)=>Object.fromEntries(keys.filter(key=>Object.hasOwn(row,key)&&(row[key]==null||['string','number'].includes(typeof row[key]))).map(key=>[key,row[key]]))

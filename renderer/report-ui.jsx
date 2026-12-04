@@ -16,7 +16,7 @@ const money = v => v == null ? '--' : '¥' + Number(v).toLocaleString('zh-CN', {
 const ratio = (a,b) => a == null || b == null || Number(b) <= 0 ? null : Number(a) / Number(b);
 const percent = v => v == null ? '--' : (Number(v) * 100).toFixed(1) + '%';
 const storeKeys = ['promo_pay_orders','promo_pay_amount','promo_verify_amount','promo_scan_users','promo_scan_favorites','promo_scan_reviews','call_total','booking_total','booking_consumed','booking_refunded','booking_pending'];
-const sumKeys = ['exposure','visits','orders','order_coupons','order_amount','verify_uv','verify_coupons','verify_amount','new_reviews','new_good_reviews','new_bad_reviews','refund_coupons','refund_amount','ask_user_cnt',...storeKeys];
+const sumKeys = ['exposure','visits','orders','order_coupons','order_amount','verify_uv','verify_coupons','verify_amount','new_reviews','new_good_reviews','new_bad_reviews','refund_coupons','refund_amount','ask_user_cnt','new_buy_uv','new_buy_cnt','new_buy_amount','new_buy_amount_actual','old_buy_uv','old_buy_cnt','old_buy_amount','old_buy_amount_actual',...storeKeys];
 function Chart({option, height=300}) {
   const ref=useRef(null);
   useEffect(()=>{
@@ -70,6 +70,8 @@ function detailColumns(withGroup,onShopClick) {
     {title:'平台',dataIndex:'platform',key:'platform',width:90,filters:['美团','点评','汇总'].map(value=>({text:value,value})),onFilter:(value,row)=>row.platform===value,render:value=><Tag color={value==='汇总'?'blue':value==='美团'?'gold':'orange'}>{value}</Tag>}
   ]),group('客流',[numericColumn('曝光人数','exposure'),numericColumn('访问人数','visits'),numericColumn('访问率','visit_rate',{rate:true,value:r=>ratio(r.visits,r.exposure)})]),
     group('下单',[numericColumn('下单人数','orders'),numericColumn('下单券数','order_coupons'),numericColumn('下单金额（原价）','order_amount')]),
+    group('新客',[numericColumn('下单人数','new_buy_uv'),numericColumn('下单券数','new_buy_cnt'),numericColumn('下单金额（原价）','new_buy_amount'),numericColumn('下单金额','new_buy_amount_actual')]),
+    group('老客',[numericColumn('下单人数','old_buy_uv'),numericColumn('下单券数','old_buy_cnt'),numericColumn('下单金额（原价）','old_buy_amount'),numericColumn('下单金额','old_buy_amount_actual')]),
     group('核销',[numericColumn('核销人次','verify_uv'),numericColumn('核销券数','verify_coupons'),numericColumn('核销金额（原价）','verify_amount'),numericColumn('核销金额 / 下单金额','verify_rate',{rate:true,value:r=>ratio(r.verify_amount,r.order_amount)})]),
     group('星级与评价',[numericColumn('星级','star'),numericColumn('新增评价','new_reviews'),numericColumn('新增好评','new_good_reviews'),numericColumn('新增差评','new_bad_reviews'),numericColumn('好评率','good_review_rate',{rate:true,value:r=>ratio(r.new_good_reviews,r.verify_coupons)}),numericColumn('差评回复率','bad_reply_rate',{rate:true})]),
     group('在线咨询',[numericColumn('在线咨询人数','ask_user_cnt'),{title:'平均响应时长',dataIndex:'avg_reply_duration',width:145,render:(v,row)=>platformMetric(row,'avg_reply_duration',value=>value??'--')??v??'--'}]),

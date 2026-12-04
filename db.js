@@ -85,6 +85,16 @@ function initDatabase() {
       new_good_reviews INTEGER DEFAULT NULL,
       new_bad_reviews INTEGER DEFAULT 0,
       bad_reply_rate REAL DEFAULT 0,
+      ask_user_cnt INTEGER DEFAULT NULL,
+      avg_reply_duration TEXT DEFAULT NULL,
+      new_buy_uv INTEGER DEFAULT NULL,
+      new_buy_cnt INTEGER DEFAULT NULL,
+      new_buy_amount REAL DEFAULT NULL,
+      new_buy_amount_actual REAL DEFAULT NULL,
+      old_buy_uv INTEGER DEFAULT NULL,
+      old_buy_cnt INTEGER DEFAULT NULL,
+      old_buy_amount REAL DEFAULT NULL,
+      old_buy_amount_actual REAL DEFAULT NULL,
       is_mock INTEGER DEFAULT 0,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -161,6 +171,22 @@ function initDatabase() {
 
   if (!db.prepare('PRAGMA table_info(daily_metrics)').all().some(c => c.name === 'new_good_reviews')) {
     db.exec('ALTER TABLE daily_metrics ADD COLUMN new_good_reviews INTEGER DEFAULT NULL')
+  }
+  const dailyMetricColumns = db.prepare('PRAGMA table_info(daily_metrics)').all().map(c => c.name)
+  if (!dailyMetricColumns.includes('ask_user_cnt')) {
+    db.exec('ALTER TABLE daily_metrics ADD COLUMN ask_user_cnt INTEGER DEFAULT NULL')
+  }
+  if (!dailyMetricColumns.includes('avg_reply_duration')) {
+    db.exec('ALTER TABLE daily_metrics ADD COLUMN avg_reply_duration TEXT DEFAULT NULL')
+  }
+  const customerMetricColumns = db.prepare('PRAGMA table_info(daily_metrics)').all().map(c => c.name)
+  for (const [name, type] of [
+    ['new_buy_uv', 'INTEGER'], ['new_buy_cnt', 'INTEGER'], ['new_buy_amount', 'REAL'], ['new_buy_amount_actual', 'REAL'],
+    ['old_buy_uv', 'INTEGER'], ['old_buy_cnt', 'INTEGER'], ['old_buy_amount', 'REAL'], ['old_buy_amount_actual', 'REAL']
+  ]) {
+    if (!customerMetricColumns.includes(name)) {
+      db.exec(`ALTER TABLE daily_metrics ADD COLUMN ${name} ${type} DEFAULT NULL`)
+    }
   }
   migrateTemplatesShopId()
   migrateRemoveTemplateUseCount()
@@ -344,7 +370,7 @@ function getPreviousMonth(yearMonth) {
   return `${prevY}-${prevM}`
 }
 
-// 咨询指标保留接口原值（响应时长可能带单位，缺失值保持 --）。
+// 咨询指标优先取接口原值（响应时长可能带单位）；简版看板快照缺少组件时回退到已保存的每日指标。
 function consultationDetails(record) {
   const snapshot = db.prepare(`SELECT response_json FROM metric_details
     WHERE shop_id = ? AND platform = ? AND start_date = ? AND end_date = ?`)
@@ -357,7 +383,7 @@ function consultationDetails(record) {
       if (Array.isArray(component?.body)) items = component.body
     } catch (_) { /* 老快照格式异常时显示缺失值 */ }
   }
-  const value = variable => items.find(it => it?.variable === variable)?.value ?? '--'
+  const value = variable => items.find(it => it?.variable === variable)?.value ?? null
   const promo = db.prepare(`SELECT pay_orders, pay_amount, verify_amount, scan_users, scan_favorites, scan_reviews
     FROM shop_promo_metrics WHERE shop_id = ? AND stat_date = ?`).get(String(record.shop_id), record.stat_date)
   const promoFields = {}
@@ -375,7 +401,8 @@ function consultationDetails(record) {
     booking_refunded: bookingValues[5] ?? null, booking_pending: bookingValues[1] ?? null,
     ...promoFields, refund_coupons: refund?.refund_coupons ?? null,
     refund_amount: refund?.refund_amount ?? null, call_total: call?.total ?? null,
-    ask_user_cnt: value('ask_user_cnt'), avg_reply_duration: value('avg_reply_duration') }
+    ask_user_cnt: value('ask_user_cnt') ?? record.ask_user_cnt ?? '--',
+    avg_reply_duration: value('avg_reply_duration') ?? record.avg_reply_duration ?? '--' }
 }
 
 // 门店经营指标服务
@@ -496,18 +523,25 @@ const metricService = {
       metric = { ...(existing?.is_mock ? {} : existing), ...metric };
     }
     const numeric = value => preserveMissing && value == null ? null : Number(value) || 0;
+    const optionalNumeric = value => value === undefined || value === null ? null : numeric(value);
     const stmt = db.prepare(`
       INSERT INTO daily_metrics (
         shop_id, shop_name, platform, stat_date,
         exposure, visits, orders, order_amount, order_coupons,
         verify_uv, verify_amount, verify_coupons,
         star, new_reviews, new_good_reviews, new_bad_reviews, bad_reply_rate,
+        ask_user_cnt, avg_reply_duration,
+        new_buy_uv, new_buy_cnt, new_buy_amount, new_buy_amount_actual,
+        old_buy_uv, old_buy_cnt, old_buy_amount, old_buy_amount_actual,
         is_mock, updated_at
       ) VALUES (
         @shop_id, @shop_name, @platform, @stat_date,
         @exposure, @visits, @orders, @order_amount, @order_coupons,
         @verify_uv, @verify_amount, @verify_coupons,
         @star, @new_reviews, @new_good_reviews, @new_bad_reviews, @bad_reply_rate,
+        @ask_user_cnt, @avg_reply_duration,
+        @new_buy_uv, @new_buy_cnt, @new_buy_amount, @new_buy_amount_actual,
+        @old_buy_uv, @old_buy_cnt, @old_buy_amount, @old_buy_amount_actual,
         @is_mock, CURRENT_TIMESTAMP
       )
       ON CONFLICT(shop_name, platform, stat_date) DO UPDATE SET
@@ -525,6 +559,16 @@ const metricService = {
         new_good_reviews = excluded.new_good_reviews,
         new_bad_reviews = excluded.new_bad_reviews,
         bad_reply_rate = excluded.bad_reply_rate,
+        ask_user_cnt = excluded.ask_user_cnt,
+        avg_reply_duration = excluded.avg_reply_duration,
+        new_buy_uv = excluded.new_buy_uv,
+        new_buy_cnt = excluded.new_buy_cnt,
+        new_buy_amount = excluded.new_buy_amount,
+        new_buy_amount_actual = excluded.new_buy_amount_actual,
+        old_buy_uv = excluded.old_buy_uv,
+        old_buy_cnt = excluded.old_buy_cnt,
+        old_buy_amount = excluded.old_buy_amount,
+        old_buy_amount_actual = excluded.old_buy_amount_actual,
         is_mock = excluded.is_mock,
         updated_at = CURRENT_TIMESTAMP
     `)
@@ -547,6 +591,16 @@ const metricService = {
       new_good_reviews: metric.new_good_reviews == null ? null : numeric(metric.new_good_reviews),
       new_bad_reviews: numeric(metric.new_bad_reviews),
       bad_reply_rate: numeric(metric.bad_reply_rate),
+      ask_user_cnt: metric.ask_user_cnt === undefined || metric.ask_user_cnt === null ? null : numeric(metric.ask_user_cnt),
+      avg_reply_duration: metric.avg_reply_duration === undefined || metric.avg_reply_duration === null ? null : String(metric.avg_reply_duration),
+      new_buy_uv: optionalNumeric(metric.new_buy_uv),
+      new_buy_cnt: optionalNumeric(metric.new_buy_cnt),
+      new_buy_amount: optionalNumeric(metric.new_buy_amount),
+      new_buy_amount_actual: optionalNumeric(metric.new_buy_amount_actual),
+      old_buy_uv: optionalNumeric(metric.old_buy_uv),
+      old_buy_cnt: optionalNumeric(metric.old_buy_cnt),
+      old_buy_amount: optionalNumeric(metric.old_buy_amount),
+      old_buy_amount_actual: optionalNumeric(metric.old_buy_amount_actual),
       is_mock: metric.is_mock ? 1 : 0
     })
   },

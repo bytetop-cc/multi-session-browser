@@ -33,9 +33,9 @@ test('simple board maps people, coupons, original amounts and platform-specific 
   data.data[2].success=false;
   assert.deepEqual(parseSimpleBoard(data,'点评'),{verify_amount:1240.5});
 });
-async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,noRightsShop=false,date='2026-11-07',statsStatus=200,statsResponse={code:200,success:true,data:{newReviewCount:0,newGoodReviewCount:0,newBadReviewCount:0,badReviewReplyPercent:'0.00%'}},reviewStatus=200,reviewResponse={code:200,success:true,data:{star:'4.9',totalReviewCount:69}},latestEndpoint=''}={}) {
+async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,noRightsShop=false,date='2026-11-07',statsStatus=200,statsResponse={code:200,success:true,data:{newReviewCount:0,newGoodReviewCount:0,newBadReviewCount:0,badReviewReplyPercent:'0.00%'}},reviewStatus=200,reviewResponse={code:200,success:true,data:{star:'4.9',totalReviewCount:69}},latestEndpoint='',overviewData=null,customerData=null}={}) {
   const requests=[],saved=[],details=[],refunds=[],notices=[];
-  const context=vm.createContext({console:{log(){},error(){}},URLSearchParams,require:name=> {assert.equal(name,'./simple-board');return {...simpleBoard,shanghaiYesterday:()=> '2026-11-08'}},
+  const context=vm.createContext({console:{log(){},error(){},warn(){}},URLSearchParams,require:name=> {assert.equal(name,'./simple-board');return {...simpleBoard,shanghaiYesterday:()=> '2026-11-08'}},
     parseGradeModule:()=>({gradeName:'铜牌',gradeValue:1,gradeExpire:null}),parseScoreDetail:()=>64.7,
     abortRangeSync:false,shopService:{getAll:()=> [{name:'测试店'}]},mainWindow:null,setTimeout:fn=> fn(),
     reportTaskError:(_,notice)=> notices.push(notice),
@@ -50,20 +50,28 @@ async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,no
       requests.push({url,options});
       if(url.startsWith('/gateway/merchant/review/recentStats?'))return {ok:statsStatus===200,json:async()=>statsResponse};
       if(url.startsWith('/gateway/merchant/review/overview?'))return {ok:reviewStatus===200,json:async()=>reviewResponse};
-      const simple=url.startsWith('/gateway/adviser/data?');
+      if(url.startsWith('/mda/v5/overview')&&overviewData)return {status:200,ok:true,json:async()=>overviewData,text:async()=>JSON.stringify(overviewData)};
+      if(url.startsWith('/mda/v5/trade')&&status===200&&businessCode===200){const body={code:200,success:true,data:[{componentId:'tradeOptionSummaryPC',body:[{name:'退款券数',value:'0'},{name:'退款金额（原价）',value:'0'}]}]};return {status:200,ok:true,json:async()=>body,text:async()=>JSON.stringify(body)};}
+      const requestUrl=new URL(url,'https://e.dianping.com');
+      const pageType=requestUrl.searchParams.get('pageType');
+      if(pageType==='v5Trade'){
+        const body=customerData||{code:10009,success:false,msg:'noRightsShop'};
+        return {status:200,ok:true,json:async()=>body,text:async()=>JSON.stringify(body)};
+      }
+      const simple=pageType==='simpleDataBoard';
       const response=simple?(noRightsShop?{code:10009,success:false,msg:'noRightsShop.132230855'}:empty?{code:200,success:true,data:[]}:fixture()):{code:businessCode,success:false,msg:'无权限'};
       const http=simple?simpleStatus:status;
       return {status:http,ok:http===200,json:async()=> response,text:async()=> http===401?'Unauthorized':JSON.stringify(response)};
     }});
   }}}};
-  vm.runInContext(main.slice(main.indexOf('async function executeDataAnalysis'),main.indexOf('// 同步开始时固定')),context);
+  vm.runInContext(main.slice(main.indexOf('async function fetchNewOldCustomerMetrics'),main.indexOf('// 同步开始时固定')),context);
   return {result:await context.executeDataAnalysis(tab,date),requests,saved,details,refunds,notices};
 }
 test('HTTP and business 401 fall back per platform using current shop and date',async()=> {
   for(const status of [401,200]) {
     const r=await sync({status});
     assert.equal(r.result.success,true);assert.equal(r.saved.length,2);assert.equal(r.refunds.length,0);assert.equal(r.notices.length,0);
-    const requests=r.requests.filter(r=> r.url.startsWith('/gateway/adviser/data?'));
+    const requests=r.requests.filter(r=> r.url.includes('pageType=simpleDataBoard'));
     assert.equal(requests.length,2);
     for(const [i,request] of requests.entries()) {
       const url=new URL(request.url,'https://e.dianping.com');
@@ -83,21 +91,21 @@ test('HTTP and business 401 fall back per platform using current shop and date',
 test('other failures do not fall back; invalid or denied simple boards never overwrite metrics',async()=> {
   for(const options of [{status:503,businessCode:503},{status:200,businessCode:403},{simpleStatus:401},{empty:true}]) {
     const r=await sync(options);assert.equal(r.result.success,false);assert.equal(r.saved.length,0);assert.equal(r.details.length,0);assert(r.notices.length>0);
-    if(options.status)assert(!r.requests.some(r=> r.url.startsWith('/gateway/adviser/data?')));
+    if(options.status)assert(!r.requests.some(r=> r.url.includes('pageType=simpleDataBoard')));
   }
 });
 test('transient overview failures are retried once before giving up',async()=>{
   const r=await sync({status:503,businessCode:503});
   assert.equal(r.result.success,false);
   assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,4);
-  assert(!r.requests.some(request=>request.url.startsWith('/gateway/adviser/data?')));
+  assert(!r.requests.some(request=>request.url.includes('pageType=simpleDataBoard')));
 });
 test('a shop with simple-board history falls back even when overview fails transiently',async()=>{
   const r=await sync({status:503,businessCode:503,latestEndpoint:'/gateway/adviser/data'});
   assert.equal(r.saved.length,2);assert.equal(r.details.length,2);
   assert.equal(r.details[0].endpoint,'/gateway/adviser/data');
   assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,4);
-  assert.equal(r.requests.filter(request=>request.url.startsWith('/gateway/adviser/data?')).length,2);
+  assert.equal(r.requests.filter(request=>request.url.includes('pageType=simpleDataBoard')).length,2);
 });
 test('noRightsShop is retried once and then reported instead of silently skipping',async()=>{
   const r=await sync({noRightsShop:true});
@@ -105,7 +113,7 @@ test('noRightsShop is retried once and then reported instead of silently skippin
   assert.equal(r.saved.length,0);assert.equal(r.details.length,0);
   assert(r.notices.length>0);
   assert.match(r.notices[0].message,/无门店权限/);
-  assert.equal(r.requests.filter(request=>request.url.startsWith('/gateway/adviser/data?')).length,4);
+  assert.equal(r.requests.filter(request=>request.url.includes('pageType=simpleDataBoard')).length,4);
 });
 
 test('range sync retries failed days once and reports recovered days',()=>{
@@ -178,4 +186,61 @@ test('recentStats is platform-specific, uses dateScope 1, never fills historical
  for(const options of [{statsStatus:401},{statsResponse:{code:10009,success:false}},{statsResponse:{code:200,success:true,data:{newReviewCount:'--'}}}]){
   const failed=await sync({date:'2026-11-08',...options});assert.equal(failed.result.success,true);assert.equal(failed.notices.length,0);assert.equal(failed.saved.length,2);assert.equal(failed.saved[0].row.new_reviews,undefined);assert.equal(failed.saved[0].row.star,4.9);
  }
+});
+
+test('overview saves online consultation users and average reply duration per platform', async () => {
+  const overviewData={code:200,success:true,data:[
+    {componentId:'trafficSummaryLineTrade',body:[{variable:'view_uv',value:'10'}]},
+    {componentId:'imSummaryPC',body:[{variable:'ask_user_cnt',value:'1,234'},{variable:'avg_reply_duration',value:'14.7秒'}]}
+  ]};
+  const r=await sync({status:200,businessCode:200,overviewData,date:'2026-11-03'});
+  assert.equal(r.result.success,true);
+  assert.equal(r.saved.length,2);
+  for(const item of r.saved){
+    assert.equal(item.row.ask_user_cnt,1234);
+    assert.equal(item.row.avg_reply_duration,'14.7秒');
+    assert.equal(item.options.preserveMissing,true);
+  }
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,2);
+});
+
+test('overview consultation unknowns are null and a missing component omits the fields', async () => {
+  const withDash={code:200,success:true,data:[
+    {componentId:'trafficSummaryLineTrade',body:[{variable:'view_uv',value:'10'}]},
+    {componentId:'imSummaryPC',body:[{variable:'ask_user_cnt',value:'--'},{variable:'avg_reply_duration',value:'--'}]}
+  ]};
+  const dash=await sync({status:200,businessCode:200,overviewData:withDash,date:'2026-11-03'});
+  assert.equal(dash.saved[0].row.ask_user_cnt,null);
+  assert.equal(dash.saved[0].row.avg_reply_duration,null);
+  const noIm={code:200,success:true,data:[{componentId:'trafficSummaryLineTrade',body:[{variable:'view_uv',value:'10'}]}]};
+  const missing=await sync({status:200,businessCode:200,overviewData:noIm,date:'2026-11-03'});
+  assert.equal(Object.hasOwn(missing.saved[0].row,'ask_user_cnt'),false);
+  assert.equal(Object.hasOwn(missing.saved[0].row,'avg_reply_duration'),false);
+});
+
+test('new and old customer metrics are saved per platform and permission failures are ignored', async () => {
+  const customerData={code:200,success:true,data:[{componentId:'newAndOldUserTable',body:{tr:[
+    {userType:1,userName:'新客',buy_uv_sum:2,buy_cnt_sum:3,buy_amt_sum:1146,buy_amt_no_shop_share_sum:1095.6},
+    {userType:2,userName:'老客',buy_uv_sum:4,buy_cnt_sum:5,buy_amt_sum:1342,buy_amt_no_shop_share_sum:1186.3}
+  ]}}]};
+  const r=await sync({customerData});
+  assert.equal(r.result.success,true);
+  assert.equal(r.saved.length,2);
+  for(const item of r.saved){
+    assert.equal(item.row.new_buy_uv,2);assert.equal(item.row.new_buy_cnt,3);
+    assert.equal(item.row.new_buy_amount,1146);assert.equal(item.row.new_buy_amount_actual,1095.6);
+    assert.equal(item.row.old_buy_uv,4);assert.equal(item.row.old_buy_cnt,5);
+    assert.equal(item.row.old_buy_amount,1342);assert.equal(item.row.old_buy_amount_actual,1186.3);
+  }
+  const requests=r.requests.filter(request=>request.url.includes('pageType=v5Trade'));
+  assert.equal(requests.length,2);
+  for(const [i,request] of requests.entries()){
+    const url=new URL(request.url,'https://e.dianping.com');
+    assert.equal(url.searchParams.get('date'),'2026-11-07,2026-11-07');
+    assert.equal(url.searchParams.get('shopIds'),'42');
+    assert.equal(url.searchParams.get('platform'),String(i+1));
+  }
+  const denied=await sync({});
+  assert.equal(denied.result.success,true);
+  assert.equal(Object.hasOwn(denied.saved[0].row,'new_buy_uv'),false);
 });
