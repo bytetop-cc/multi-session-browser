@@ -476,6 +476,13 @@ const metricService = {
       .map(row => ({ ...row, response: JSON.parse(row.response_json) }))
   },
 
+  // 最近一次成功使用的明细接口：简版看板门店在 overview 偶发失败时也应回退到简版看板。
+  getLatestDetailEndpoint(shopId, platform) {
+    return db.prepare(`SELECT endpoint FROM metric_details
+      WHERE shop_id = ? AND platform = ?
+      ORDER BY end_date DESC LIMIT 1`).get(String(shopId), platform)?.endpoint || ''
+  },
+
   // 按门店、日期和平台替换每日数据前，清除对应平台的旧记录。
   clearShopDatePlatform(shopName, statDate, platform) {
     return db.prepare('DELETE FROM daily_metrics WHERE shop_name = ? AND stat_date = ? AND platform = ?').run(shopName, statDate, platform)

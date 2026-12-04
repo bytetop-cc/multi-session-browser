@@ -33,13 +33,13 @@ test('simple board maps people, coupons, original amounts and platform-specific 
   data.data[2].success=false;
   assert.deepEqual(parseSimpleBoard(data,'点评'),{verify_amount:1240.5});
 });
-async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,noRightsShop=false,date='2026-11-07',statsStatus=200,statsResponse={code:200,success:true,data:{newReviewCount:0,newGoodReviewCount:0,newBadReviewCount:0,badReviewReplyPercent:'0.00%'}},reviewStatus=200,reviewResponse={code:200,success:true,data:{star:'4.9',totalReviewCount:69}}}={}) {
+async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,noRightsShop=false,date='2026-11-07',statsStatus=200,statsResponse={code:200,success:true,data:{newReviewCount:0,newGoodReviewCount:0,newBadReviewCount:0,badReviewReplyPercent:'0.00%'}},reviewStatus=200,reviewResponse={code:200,success:true,data:{star:'4.9',totalReviewCount:69}},latestEndpoint=''}={}) {
   const requests=[],saved=[],details=[],refunds=[],notices=[];
   const context=vm.createContext({console:{log(){},error(){}},URLSearchParams,require:name=> {assert.equal(name,'./simple-board');return {...simpleBoard,shanghaiYesterday:()=> '2026-11-08'}},
     parseGradeModule:()=>({gradeName:'铜牌',gradeValue:1,gradeExpire:null}),parseScoreDetail:()=>64.7,
     abortRangeSync:false,shopService:{getAll:()=> [{name:'测试店'}]},mainWindow:null,setTimeout:fn=> fn(),
     reportTaskError:(_,notice)=> notices.push(notice),
-    metricService:{saveBookingTotal(){},savePromoMetrics(){},saveCallTotal(){},saveRefundMetrics:row=> refunds.push(row),saveDetails:row=> details.push(row),saveGrowthMetrics(){},upsert:(row,options)=> saved.push({row,options})}});
+    metricService:{saveBookingTotal(){},savePromoMetrics(){},saveCallTotal(){},saveRefundMetrics:row=> refunds.push(row),saveDetails:row=> details.push(row),saveGrowthMetrics(){},getLatestDetailEndpoint:()=>latestEndpoint,upsert:(row,options)=> saved.push({row,options})}});
   const tab={id:'test',view:{webContents:{executeJavaScript:async code=> {
     new vm.Script(code);
     if(code.includes('/gateway/merchant/general/shopinfo'))return [{shopId:42,shopName:'测试店'}];
@@ -86,15 +86,49 @@ test('other failures do not fall back; invalid or denied simple boards never ove
     if(options.status)assert(!r.requests.some(r=> r.url.startsWith('/gateway/adviser/data?')));
   }
 });
-test('noRightsShop silently skips the unauthorized platform and continues remaining platforms',async()=>{
-  const r=await sync({noRightsShop:true});
-  assert.equal(r.result.success,true);assert.equal(r.result.errorsReported,false);
-  assert.equal(r.result.skippedCount,0);assert.equal(r.saved.length,0);assert.equal(r.details.length,0);
-  assert.equal(r.notices.length,0);
+test('transient overview failures are retried once before giving up',async()=>{
+  const r=await sync({status:503,businessCode:503});
+  assert.equal(r.result.success,false);
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,4);
+  assert(!r.requests.some(request=>request.url.startsWith('/gateway/adviser/data?')));
+});
+test('a shop with simple-board history falls back even when overview fails transiently',async()=>{
+  const r=await sync({status:503,businessCode:503,latestEndpoint:'/gateway/adviser/data'});
+  assert.equal(r.saved.length,2);assert.equal(r.details.length,2);
+  assert.equal(r.details[0].endpoint,'/gateway/adviser/data');
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,4);
   assert.equal(r.requests.filter(request=>request.url.startsWith('/gateway/adviser/data?')).length,2);
-  assert.equal(r.result.message.includes('noRightsShop'),false);
+});
+test('noRightsShop is retried once and then reported instead of silently skipping',async()=>{
+  const r=await sync({noRightsShop:true});
+  assert.equal(r.result.success,false);assert.equal(r.result.errorsReported,true);
+  assert.equal(r.saved.length,0);assert.equal(r.details.length,0);
+  assert(r.notices.length>0);
+  assert.match(r.notices[0].message,/无门店权限/);
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/gateway/adviser/data?')).length,4);
 });
 
+test('range sync retries failed days once and reports recovered days',()=>{
+  assert.match(main, /const retryDates = retryCandidates\.slice\(0, 31\)/);
+  assert.match(main, /missingOnlyDates/);
+  assert.match(main, /everMatched/);
+  assert.match(main, /正在自动重试/);
+  assert.match(main, /recoveredDays/);
+  assert.match(main, /自动重试补全/);
+});
+test('sync reports configured shops missing from every open tab',()=>{
+  assert.match(main, /matchedShopNames/);
+  assert.match(main, /未在任何已打开标签页中找到门店/);
+  assert.match(main, /missingShops/);
+});
+test('tabs without configured shops are ignored when another tab covered them',()=>{
+  assert.match(main, /noMatchedShops/);
+  assert.match(main, /已忽略该标签页/);
+});
+test('single-day sync retries once after a failure',()=>{
+  assert.match(main, /async function executeSingleSyncWithRetry/);
+  assert.match(main, /setTimeout\(r, 2500\)/);
+});
 test('review overview parses only valid star, not cumulative review counts',()=>{
   assert.equal(parseReviewOverviewStar({code:200,success:true,data:{star:'4.6',totalReviewCount:69}}),4.6);
   for(const star of [null,'','--','6','-1','4.6星',{},true])assert.equal(parseReviewOverviewStar({code:200,success:true,data:{star}}),null);

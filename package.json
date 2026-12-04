@@ -49,6 +49,7 @@
       "analysis-excel.js",
       "analysis-image.js",
       "wechat-send.js",
+      "sync-schedule.js",
       "overview-image.html"
     ],
     "mac": {

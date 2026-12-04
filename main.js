@@ -4,7 +4,7 @@ const path = require('path')
 // 强制指定 userData 目录为 multi-session-browser，确保数据库和 Session 数据不会因为重命名而发生变化
 app.setPath('userData', path.join(app.getPath('appData'), 'multi-session-browser'))
 
-const { BrowserWindow, BrowserView, ipcMain, session, Notification } = require('electron')
+const { BrowserWindow, BrowserView, ipcMain, session, Notification, powerMonitor } = require('electron')
 const { initDatabase, shopService, templateService, settingService, metricService, db } = require('./db')
 const { AutoHelper } = require('./auto-helper')
 const { readReviewFilterDebug } = require('./iframe-bridge')
@@ -234,6 +234,8 @@ app.whenReady().then(() => {
   initDatabase()
   require('./analysis-main').registerAnalysis({ app, db, ipcMain, BrowserWindow, safeStorage: require('electron').safeStorage, metricService, settingService })
   createMainWindow()
+  startSyncScheduler()
+  powerMonitor.on('resume',()=>checkScheduledSync())
 })
 
 app.on('window-all-closed', () => {
@@ -948,19 +950,19 @@ let isRangeSyncing = false;
 let isSingleSyncing = false;
 let abortRangeSync = false;
 
-async function executeDataAnalysis(tab, customDateStr = null) {
+async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
 
   if (!tab) {
     return { success: false, message: '未找到可用标签页，请打开点评商户后台' };
   }
 
   if (abortRangeSync) {
-    return { success: false, message: '同步任务已被中止' };
+    return { success: false, shopListLoaded: false, message: '同步任务已被中止' };
   }
 
   const shops = shopService.getAll();
   if (shops.length === 0) {
-    return { success: false, message: '请先在设置中添加门店' };
+    return { success: false, shopListLoaded: false, message: '请先在设置中添加门店' };
   }
 
   // 1. 获取点评后台的所有门店列表以进行匹配
@@ -991,11 +993,11 @@ async function executeDataAnalysis(tab, customDateStr = null) {
     `);
   } catch (e) {
     console.error('[数据分析] executeJavaScript 获取门店列表失败:', e.message);
-    return { success: false, message: '无法获取商户门店列表，请确保已登录' };
+    return { success: false, shopListLoaded: false, message: '无法获取商户门店列表，请确保已登录' };
   }
 
   if (!apiShopList || apiShopList.length === 0) {
-    return { success: false, message: '获取点评商户门店列表为空，请先登录' };
+    return { success: false, shopListLoaded: false, message: '获取点评商户门店列表为空，请先登录' };
   }
 
   // 辅助匹配函数
@@ -1022,7 +1024,7 @@ async function executeDataAnalysis(tab, customDateStr = null) {
   }
 
   if (matchedShops.length === 0) {
-    return { success: false, message: '未匹配到任何点评后台门店，请检查门店名称设置' };
+    return { success: false, noMatchedShops: true, shopListLoaded: true, matchedShopNames: [], message: '未匹配到任何点评后台门店，请检查门店名称设置' };
   }
 
   // 确定目标统计日期 (格式为 YYYY-MM-DD，默认为昨天)
@@ -1037,9 +1039,14 @@ async function executeDataAnalysis(tab, customDateStr = null) {
   let simpleBoardCount = 0;
   let deniedRefundCount = 0;
   let errorMessages = [];
+  // 自动重试时先暂缓报错，只有最终仍失败才提示，避免“重试已成功却弹接口报错”。
+  const deferNotice = options && options.reportErrors === false;
+  const pendingNotices = [];
   function addSyncError(message,endpoint){
     errorMessages.push(message);
-    reportTaskError(tab,{task:'同步数据',endpoint,message,date:dateStr});
+    const notice={task:'同步数据',endpoint,message,date:dateStr};
+    pendingNotices.push(notice);
+    if (!deferNotice) reportTaskError(tab,notice);
   }
 
   for (const item of matchedShops) {
@@ -1239,8 +1246,7 @@ async function executeDataAnalysis(tab, customDateStr = null) {
       let mdaData = null;
       let overviewResponse = null;
       let overviewFailure = '';
-      try {
-        overviewResponse = await tab.view.webContents.executeJavaScript(`
+      const overviewScript = `
           (async function() {
             try {
               const res = await fetch('/mda/v5/overview', {
@@ -1259,78 +1265,100 @@ async function executeDataAnalysis(tab, customDateStr = null) {
               return json;
             } catch (e) { return {_syncError:e.name+': '+e.message}; }
           })()
-        `);
-      } catch (e) {
-        overviewFailure=e.message;
-        console.error(`[数据分析] 调用 ${displayName} (${platformName}) overview 接口失败:`, e.message);
+        `;
+      for(let overviewAttempt=0;overviewAttempt<2;overviewAttempt++){
+        try {
+          overviewResponse = await tab.view.webContents.executeJavaScript(overviewScript);
+        } catch (e) {
+          overviewFailure=e.message;
+          overviewResponse=null;
+          console.error(`[数据分析] 调用 ${displayName} (${platformName}) overview 接口失败:`, e.message);
+        }
+        if(overviewResponse && !overviewResponse._syncError) break;
+        if(overviewResponse?._permissionDenied) break;
+        if(overviewAttempt===0) await new Promise(r=>setTimeout(r,1500));
       }
 
-      if (overviewResponse?._permissionDenied) {
+      const prefersSimpleBoard = metricService.getLatestDetailEndpoint?.(shopId, platformName) === '/gateway/adviser/data';
+      if (overviewResponse?._permissionDenied || (prefersSimpleBoard && (!overviewResponse || overviewResponse._syncError))) {
         const endpoint = '/gateway/adviser/data';
         const simpleQuery = new URLSearchParams({ source: '1', device: 'pc', date: dateParam,
           platform: String(platformVal), pageType: 'simpleDataBoard', optionType: '',
           shopIds: String(shopId), excludeShopIds: '', cityId: '', prdIds: '', spuId: '',
           pageNum: '', pageSize: '', sign: '', fromPage: '',
           yodaReady: 'h5', csecplatform: '4', csecversion: '4.3.0' }).toString();
-        try {
-          const simple = await tab.view.webContents.executeJavaScript(
-            '(async () => { try {' +
-            'const res = await fetch(' + JSON.stringify(endpoint + '?' + simpleQuery) +
-            ",{credentials:'include',signal:AbortSignal.timeout(15000)});" +
-            "if (!res.ok) return {_syncError:'HTTP '+res.status};" +
-            'const json = await res.json();' +
-            'if (json.success !== true || Number(json.code) !== 200 || !Array.isArray(json.data)) ' +
-            "return {_syncError:'业务码 '+String(json.code)+'：'+String(json.msg||json.message||'简版看板返回异常').slice(0,240)};" +
-            "return json; } catch(e) {return {_syncError:e.name+': '+e.message};} })()"
-          );
-          if (!simple || simple._syncError) {
-            const message = simple?._syncError || '未返回结果';
-            if (/(?:noRightsShop|无门店权限)/i.test(message)) {
-              console.log('[' + displayName + ' · ' + platformName + '] 简版看板无门店权限，跳过');
-              continue;
-            }
-            throw new Error(message);
+        const simpleScript = '(async () => { try {' +
+          'const res = await fetch(' + JSON.stringify(endpoint + '?' + simpleQuery) +
+          ",{credentials:'include',signal:AbortSignal.timeout(15000)});" +
+          "if (!res.ok) return {_syncError:'HTTP '+res.status};" +
+          'const json = await res.json();' +
+          'if (json.success !== true || Number(json.code) !== 200 || !Array.isArray(json.data)) ' +
+          "return {_syncError:'业务码 '+String(json.code)+'：'+String(json.msg||json.message||'简版看板返回异常').slice(0,240)};" +
+          "return json; } catch(e) {return {_syncError:e.name+': '+e.message};} })()";
+        let simpleSaved = false;
+        let simpleFailure = '';
+        for (let simpleAttempt = 0; simpleAttempt < 2; simpleAttempt++) {
+          let simple = null;
+          try {
+            simple = await tab.view.webContents.executeJavaScript(simpleScript);
+            simpleFailure = simple?._syncError || '';
+          } catch (error) {
+            simpleFailure = error.message;
           }
-          const metrics = require('./simple-board').parseSimpleBoard(simple, platformName);
-          if (!Object.keys(metrics).length) throw new Error('简版看板没有有效经营指标');
-          // 评价概览不支持历史日期，仅补昨日星级，不把累计评价数当作新增数。
-          if (dateStr === require('./simple-board').shanghaiYesterday()) {
+          if (simple && !simpleFailure) {
             try {
-              const reviewOverview = await tab.view.webContents.executeJavaScript(
-                '(async () => {try {' +
-                'const response=await fetch("/gateway/merchant/review/overview?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
-                'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
-                JSON.stringify(JSON.stringify({platform:platformVal,shopIds:[shopId]})) +
-                '});return response.ok?await response.json():null;}catch(_){return null;}})()'
-              );
-              const star = require('./simple-board').parseReviewOverviewStar(reviewOverview);
-              if (star !== null) {
-                metrics.star = star;
-                simple.reviewOverviewSupplement = reviewOverview;
+              const metrics = require('./simple-board').parseSimpleBoard(simple, platformName);
+              if (!Object.keys(metrics).length) throw new Error('简版看板没有有效经营指标');
+              // 评价概览不支持历史日期，仅补昨日星级，不把累计评价数当作新增数。
+              if (dateStr === require('./simple-board').shanghaiYesterday()) {
+                try {
+                  const reviewOverview = await tab.view.webContents.executeJavaScript(
+                    '(async () => {try {' +
+                    'const response=await fetch("/gateway/merchant/review/overview?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
+                    'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
+                    JSON.stringify(JSON.stringify({platform:platformVal,shopIds:[shopId]})) +
+                    '});return response.ok?await response.json():null;}catch(_){return null;}})()'
+                  );
+                  const star = require('./simple-board').parseReviewOverviewStar(reviewOverview);
+                  if (star !== null) {
+                    metrics.star = star;
+                    simple.reviewOverviewSupplement = reviewOverview;
+                  }
+                } catch (_) { /* 补充失败保留简版看板或已有星级，不中断同步。 */ }
+                try {
+                  const recentStats = await tab.view.webContents.executeJavaScript(
+                    '(async () => {try {' +
+                    'const response=await fetch("/gateway/merchant/review/recentStats?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
+                    'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
+                    JSON.stringify(JSON.stringify({platform:platformVal,dateScope:1,shopIds:[shopId]})) +
+                    '});return response.ok?await response.json():null;}catch(_){return null;}})()'
+                  );
+                  const reviewMetrics = require('./simple-board').parseRecentReviewStats(recentStats);
+                  Object.assign(metrics,reviewMetrics);
+                  if (Object.keys(reviewMetrics).length) simple.recentStatsSupplement = recentStats;
+                } catch (_) { /* 评价补充失败不影响经营数据，也不覆盖已有记录。 */ }
               }
-            } catch (_) { /* 补充失败保留简版看板或已有星级，不中断同步。 */ }
-            try {
-              const recentStats = await tab.view.webContents.executeJavaScript(
-                '(async () => {try {' +
-                'const response=await fetch("/gateway/merchant/review/recentStats?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
-                'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
-                JSON.stringify(JSON.stringify({platform:platformVal,dateScope:1,shopIds:[shopId]})) +
-                '});return response.ok?await response.json():null;}catch(_){return null;}})()'
-              );
-              const reviewMetrics = require('./simple-board').parseRecentReviewStats(recentStats);
-              Object.assign(metrics,reviewMetrics);
-              if (Object.keys(reviewMetrics).length) simple.recentStatsSupplement = recentStats;
-            } catch (_) { /* 评价补充失败不影响经营数据，也不覆盖已有记录。 */ }
+              metricService.saveDetails({ shopId, shopName: displayName, platform: platformName,
+                date: dateStr, requestBody: simpleQuery, response: simple, endpoint });
+              metricService.upsert({ shop_id: String(shopId), shop_name: displayName,
+                platform: platformName, stat_date: dateStr, ...metrics }, { preserveMissing: true });
+              successCount++;
+              simpleBoardCount++;
+              simpleSaved = true;
+              break;
+            } catch (error) {
+              simpleFailure = error.message;
+            }
           }
-          metricService.saveDetails({ shopId, shopName: displayName, platform: platformName,
-            date: dateStr, requestBody: simpleQuery, response: simple, endpoint });
-          metricService.upsert({ shop_id: String(shopId), shop_name: displayName,
-            platform: platformName, stat_date: dateStr, ...metrics }, { preserveMissing: true });
-          successCount++;
-          simpleBoardCount++;
-        } catch (error) {
+          if (simpleAttempt === 0) await new Promise(r => setTimeout(r, 1500));
+        }
+        if (!simpleSaved) {
           skippedCount++;
-          addSyncError('[' + displayName + ' · ' + platformName + '] 简版看板同步失败：' + error.message + '，保留已有记录', endpoint);
+          if (/noRightsShop|无门店权限/i.test(simpleFailure)) {
+            addSyncError('[' + displayName + ' · ' + platformName + '] 简版看板无门店权限，未同步该平台（可稍后重试）', endpoint);
+          } else {
+            addSyncError('[' + displayName + ' · ' + platformName + '] 简版看板同步失败：' + (simpleFailure || '未返回结果') + '，保留已有记录', endpoint);
+          }
         }
         continue;
       }
@@ -1488,31 +1516,140 @@ async function executeDataAnalysis(tab, customDateStr = null) {
     success: !abortRangeSync && errorMessages.length === 0,
     skippedCount,
     errorsReported:errorMessages.length>0,
+    notices: pendingNotices,
     savedCount:successCount,
     message: finalMsg,
-    date: dateStr
+    date: dateStr,
+    shopListLoaded: true,
+    matchedShopNames: matchedShops.map(item => item.cfg.name)
   };
 }
 // 同步开始时固定标签页集合，各标签页并行，单个失败不影响其他标签页。
-async function executeAllTabsDataAnalysis(syncTabs, date) {
+async function executeAllTabsDataAnalysis(syncTabs, date, options = {}) {
+  const deferNotice = options && options.reportErrors === false;
+  const pendingNotices = [];
+  function queueNotice(tab, notice) {
+    if (deferNotice) pendingNotices.push({ tabId: tab.id, notice });
+    else reportTaskError(tab, notice);
+  }
   const results = await Promise.all(syncTabs.map(async (tab, index) => {
     try {
-      const result=await executeDataAnalysis(tab,date);
-      if(!result.success&&!result.errorsReported&&!abortRangeSync)reportTaskError(tab,{task:'同步数据',endpoint:result.endpoint||'/gateway/merchant/general/shopinfo',message:result.message,date});
+      const result=await executeDataAnalysis(tab,date,options);
+      if(deferNotice)for (const notice of result.notices || []) pendingNotices.push({ tabId: tab.id, notice });
+      if(!result.success&&!result.errorsReported&&!result.noMatchedShops&&!abortRangeSync)queueNotice(tab,{task:'同步数据',endpoint:result.endpoint||'/gateway/merchant/general/shopinfo',message:result.message,date});
       return {...result,tab:index+1,tabId:tab.id};
     } catch (error) {
-      reportTaskError(tab,{task:'同步数据',endpoint:'同步任务执行',message:error.message,date});
-      return {success:false,tab:index+1,tabId:tab.id,message:error.message};
+      const notice={task:'同步数据',endpoint:'同步任务执行',message:error.message,date};
+      queueNotice(tab, notice);
+      return {success:false,shopListLoaded:false,tab:index+1,tabId:tab.id,message:error.message,notices:[notice]};
     }
   }));
+  const anyMatched = results.some(result => (result.matchedShopNames || []).length > 0);
+  const effectiveResults = anyMatched
+    ? results.map(result => result.noMatchedShops ? { ...result, success: true } : result)
+    : results;
+  const shopListLoadedEverywhere = results.every(result => result.shopListLoaded !== false);
+  const covered = new Set(results.flatMap(result => result.matchedShopNames || []));
+  const missingShops = shopListLoadedEverywhere
+    ? shopService.getAll().map(shop => shop.name).filter(name => !covered.has(name))
+    : [];
+  const missingNote = missingShops.length
+    ? `\n未在任何已打开标签页中找到门店：${missingShops.join('、')}，请打开对应账号的标签页并登录后再同步`
+    : '';
   return {
-    success: results.every(result => result.success),
+    success: effectiveResults.every(result => result.success),
     date,
     skippedCount: results.reduce((sum, result) => sum + (result.skippedCount || 0), 0),
     results,
+    notices: pendingNotices,
     savedCount:results.reduce((sum,result)=>sum+(result.savedCount||0),0),
-    message: results.map(result => `[Tab ${result.tab}] ${result.message}`).join('\n')
+    missingShops,
+    hasErrors: results.some(result => !result.success) || missingShops.length > 0,
+    errorDetails: missingShops.length ? [`未找到门店：${missingShops.join('、')}（请打开对应账号的标签页并登录）`] : [],
+    message: results.map(result => `[Tab ${result.tab}] ${result.noMatchedShops && anyMatched ? '未匹配到已配置门店（已忽略该标签页）' : result.message}`).join('\n') + missingNote
   };
+}
+
+// ========== 定时同步：每天 08:30（上海时间）自动同步昨天数据 ==========
+const {shanghaiNow,yesterday,inScheduleWindow,SCHEDULE_TIME}=require('./sync-schedule')
+let syncScheduleTimer=null,syncScheduleRunning=false,syncScheduleAttemptDate=''
+function notifySyncSchedule(title,body){
+ try{if(Notification.isSupported())new Notification({title,body:String(body||'').slice(0,200)}).show()}catch(_){}
+}
+function publishSyncScheduleStatus(status){
+ settingService.set('sync_schedule_last_status',status)
+ for(const window of [settingsWindow,dashboardWindow,mainWindow]){
+  if(window&&!window.isDestroyed())window.webContents.send('sync-schedule-updated',{status})
+ }
+}
+// 重试结束后才把最终失败上报到界面，成功补全时不再残留“接口报错”提示。
+function reportSyncNotices(syncTabs, notices) {
+  if (!notices || notices.length === 0) return;
+  const tabsById = new Map(syncTabs.map(tab => [tab.id, tab]));
+  for (const item of notices) {
+    const tab = tabsById.get(item.tabId);
+    if (tab) reportTaskError(tab, item.notice);
+  }
+}
+async function executeSingleSyncWithRetry(syncTabs, date) {
+  let finalTabs = syncTabs;
+  let result = await executeAllTabsDataAnalysis(syncTabs, date, { reportErrors: false });
+  if ((!result.success || (result.missingShops || []).length > 0) && !abortRangeSync) {
+    await new Promise(r => setTimeout(r, 2500));
+    if (!abortRangeSync) {
+      // 重试前刷新标签页，期间新开的门店账号标签页也能被重试补上。
+      const openTabs = [...tabs.values()];
+      const retryTabs = openTabs.length ? openTabs : syncTabs;
+      finalTabs = retryTabs;
+      let retry;
+      try {
+        retry = await executeAllTabsDataAnalysis(retryTabs, date, { reportErrors: false });
+      } catch (error) {
+        retry = { success: false, savedCount: 0, message: error.message, notices: [] };
+      }
+      if (retry.success || (retry.savedCount || 0) >= (result.savedCount || 0)) result = retry;
+    }
+  }
+  if (!result.success && !abortRangeSync) reportSyncNotices(finalTabs, result.notices);
+  return result;
+}
+async function runScheduledSync(date){
+ if(isSingleSyncing||isRangeSyncing)return {success:false,message:'已有同步任务正在进行中'}
+ const syncTabs=[...tabs.values()]
+ if(!syncTabs.length)return {success:false,message:'未找到可用标签页，请先打开并登录商户后台'}
+ isSingleSyncing=true
+ abortRangeSync=false
+ try{return await executeSingleSyncWithRetry(syncTabs,date)}finally{isSingleSyncing=false}
+}
+async function checkScheduledSync(){
+ const now=shanghaiNow()
+ if(!inScheduleWindow(now.time))return
+ if(syncScheduleRunning||isSingleSyncing||isRangeSyncing)return
+ if(settingService.get('sync_schedule_enabled')==='0')return
+ const target=yesterday(now.date)
+ if(settingService.get('sync_schedule_last_date')===target)return
+ if(syncScheduleAttemptDate===now.date)return
+ syncScheduleAttemptDate=now.date
+ syncScheduleRunning=true
+ try{
+  const result=await runScheduledSync(target),stamp=`${now.date} ${now.time}`
+  if(result.success){
+   settingService.set('sync_schedule_last_date',target)
+   publishSyncScheduleStatus(`${stamp} 已自动同步 ${target}`)
+   notifySyncSchedule('定时同步完成',`已同步 ${target} 的经营数据`)
+  }else{
+   publishSyncScheduleStatus(`${stamp} 自动同步未完成：${result.message}`)
+   notifySyncSchedule('定时同步未完成',result.message)
+  }
+ }catch(error){
+  publishSyncScheduleStatus(`${now.date} ${now.time} 自动同步异常：${error.message}`)
+  notifySyncSchedule('定时同步异常',error.message)
+ }finally{syncScheduleRunning=false}
+}
+function startSyncScheduler(){
+ if(syncScheduleTimer)return
+ syncScheduleTimer=setInterval(checkScheduledSync,20000)
+ setTimeout(checkScheduledSync,5000)
 }
 
 // 数据分析任务（支持传入指定日期）
@@ -1527,7 +1664,7 @@ ipcMain.handle('run-data-analysis', async (event, customDateStr = null) => {
   isSingleSyncing = true;
   abortRangeSync = false;
   try {
-    return await executeAllTabsDataAnalysis(syncTabs, customDateStr);
+    return await executeSingleSyncWithRetry(syncTabs, customDateStr);
   } finally {
     isSingleSyncing = false;
   }
@@ -1539,10 +1676,15 @@ ipcMain.handle('sync-date-range', async (event, { startDate, endDate }) => {
     return { success: false, message: '已有同步任务正在进行中，请稍候' };
   }
 
-  const syncTabs = [...tabs.values()];
+  let syncTabs = [...tabs.values()];
   if (!syncTabs.length) {
     return { success: false, message: '未找到可用标签页，请先打开并登录点评商户后台' };
   }
+  // 同步途中可能新开/关闭标签页（常见于补充登录门店账号），每天开始前刷新一次。
+  const refreshSyncTabs = () => {
+    const openTabs = [...tabs.values()];
+    if (openTabs.length) syncTabs = openTabs;
+  };
 
   const start = new Date(startDate + 'T12:00:00');
   const end = new Date(endDate + 'T12:00:00');
@@ -1562,10 +1704,7 @@ ipcMain.handle('sync-date-range', async (event, { startDate, endDate }) => {
   isRangeSyncing = true;
   abortRangeSync = false;
 
-  let savedCount = 0;
-  let successDays = 0;
-  let failedDays = 0;
-  const errorDetails = [];
+  const outcomes = new Map();
 
   try {
     for (let i = 0; i < dates.length; i++) {
@@ -1575,6 +1714,7 @@ ipcMain.handle('sync-date-range', async (event, { startDate, endDate }) => {
       }
 
       const currentDate = dates[i];
+      refreshSyncTabs();
       const progressPayload = {
         current: i + 1,
         total: dates.length,
@@ -1592,18 +1732,12 @@ ipcMain.handle('sync-date-range', async (event, { startDate, endDate }) => {
 
       let dayResult;
       try {
-        dayResult = await executeAllTabsDataAnalysis(syncTabs, currentDate);
+        dayResult = await executeAllTabsDataAnalysis(syncTabs, currentDate, { reportErrors: false });
       } catch (error) {
-        dayResult = { success: false, message: `当日处理失败，继续后续日期: ${error.message}` };
+        dayResult = { success: false, savedCount: 0, notices: [], message: `当日处理失败，继续后续日期: ${error.message}` };
         console.error('[批量按天同步]', dayResult.message);
       }
-      savedCount+=dayResult.savedCount||0;
-      if (dayResult.success) {
-        successDays++;
-      } else {
-        failedDays++;
-        errorDetails.push(`${currentDate}: ${dayResult.message}`);
-      }
+      outcomes.set(currentDate, dayResult);
 
       // 每天之间增加 1.5s 缓冲以防商户后台频控
       if (i < dates.length - 1 && !abortRangeSync) {
@@ -1611,19 +1745,82 @@ ipcMain.handle('sync-date-range', async (event, { startDate, endDate }) => {
       }
     }
 
+    // 失败日期自动再跑一轮：门店接口/权限状态偶发异常时，第二次同步往往就能补上。
+    const firstPass = dates.map(date => ({ date, outcome: outcomes.get(date) })).filter(item => item.outcome);
+    const everMatched = new Set(firstPass.flatMap(({ outcome }) => (outcome.results || []).flatMap(result => result.matchedShopNames || [])));
+    const failedDates = firstPass.filter(({ outcome }) => !outcome.success).map(({ date }) => date);
+    // 第一轮未覆盖的门店若在后续日期已出现，说明对应标签页已打开，重试这些日期把缺的数据补上。
+    const missingOnlyDates = firstPass
+      .filter(({ outcome }) => outcome.success && (outcome.missingShops || []).some(name => everMatched.has(name)))
+      .map(({ date }) => date);
+    const retryCandidates = [...new Set([...failedDates, ...missingOnlyDates])];
+    const retryDates = retryCandidates.slice(0, 31);
+    let retriedDays = 0;
+    let recoveredDays = 0;
+    if (retryDates.length > 0 && !abortRangeSync) {
+      await new Promise(r => setTimeout(r, 3000));
+      for (let i = 0; i < retryDates.length; i++) {
+        if (abortRangeSync) break;
+        refreshSyncTabs();
+        const retryDate = retryDates[i];
+        retriedDays++;
+        const progressPayload = {
+          current: i + 1,
+          total: retryDates.length,
+          date: retryDate,
+          percent: 100,
+          message: `正在自动重试 [${i + 1}/${retryDates.length}]: ${retryDate}...`
+        };
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sync-range-progress', progressPayload);
+        if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.webContents.send('sync-range-progress', progressPayload);
+        let retryResult;
+        try {
+          retryResult = await executeAllTabsDataAnalysis(syncTabs, retryDate, { reportErrors: false });
+        } catch (error) {
+          retryResult = { success: false, savedCount: 0, notices: [], message: `重试失败: ${error.message}` };
+        }
+        const previous = outcomes.get(retryDate) || {};
+        // 重试成功或补到了更多数据就采用重试结果，否则保留第一轮结果及其报错信息。
+        if (retryResult.success || (retryResult.savedCount || 0) >= (previous.savedCount || 0)) outcomes.set(retryDate, retryResult);
+        if (retryResult.success && (retryResult.missingShops || []).length === 0) recoveredDays++;
+        if (i < retryDates.length - 1 && !abortRangeSync) {
+          await new Promise(r => setTimeout(r, 1500));
+        }
+      }
+    }
+
+    const missingShops = [...new Set(dates.flatMap(date => outcomes.get(date)?.missingShops || []))];
+    const successDays = dates.filter(date => outcomes.get(date)?.success).length;
+    const failedDays = dates.length - successDays;
+    const savedCount = dates.reduce((sum, date) => sum + (outcomes.get(date)?.savedCount || 0), 0);
+    const errorDetails = dates.filter(date => outcomes.has(date) && !outcomes.get(date).success).map(date => `${date}: ${outcomes.get(date).message}`);
     const wasAborted = abortRangeSync;
+    // 只提示最终仍未成功的日期；自动重试补全的日期不再残留接口报错。
+    if (!wasAborted) {
+      for (const date of dates) {
+        const outcome = outcomes.get(date);
+        if (outcome && !outcome.success) reportSyncNotices(syncTabs, outcome.notices);
+      }
+    }
+    const retrySkipped = Math.max(0, retryCandidates.length - retryDates.length);
+    const retryNote = (recoveredDays > 0 ? `（自动重试补全 ${recoveredDays} 天）` : '') + (retrySkipped > 0 ? `（另有 ${retrySkipped} 天未自动重试，请再次同步）` : '');
+    if (missingShops.length) errorDetails.push(`未找到门店：${missingShops.join('、')}（请打开对应账号的标签页并登录）`);
+    const missingNote = missingShops.length ? `（未找到门店：${missingShops.join('、')}，请打开对应账号的标签页并登录）` : '';
     const finalMsg = wasAborted
       ? `已停止按天同步。已完成 ${successDays} 天入库，未完成 ${dates.length - successDays} 天`
-      : `按天同步完成！已成功将 ${successDays} 天经营数据保存至本地数据库${failedDays > 0 ? `（${failedDays} 天拉取失败）` : ''}`;
+      : `按天同步完成！已成功将 ${successDays} 天经营数据保存至本地数据库${failedDays > 0 ? `（${failedDays} 天拉取失败）` : ''}${retryNote}${missingNote}`;
 
     return {
-      success: successDays > 0 && failedDays === 0 && !wasAborted,
-      hasErrors: failedDays > 0,
+      success: successDays > 0 && failedDays === 0 && missingShops.length === 0 && !wasAborted,
+      hasErrors: failedDays > 0 || missingShops.length > 0,
       savedCount,
       aborted: wasAborted,
       totalDays: dates.length,
       successDays,
       failedDays,
+      retriedDays,
+      recoveredDays,
+      missingShops,
       errorDetails,
       message: finalMsg
     };

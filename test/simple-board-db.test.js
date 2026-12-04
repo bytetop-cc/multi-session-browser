@@ -22,6 +22,8 @@ test('partial board saves preserve full metrics, keep zeros, isolate platforms a
     assert.equal(row.new_reviews,0);assert.equal(row.new_good_reviews,0);assert.equal(row.new_bad_reviews,0);assert.equal(row.bad_reply_rate,0);assert.equal(row.star,4.9);assert.equal(row.orders,7);
     metricService.saveDetails({shopId:'42',shopName:'测试店',platform:'点评',date:base.stat_date,requestBody:'pageType=simpleDataBoard',response:{data:[]},endpoint:'/gateway/adviser/data'});
     assert.equal(metricService.getDetails({shopId:'42',platform:'点评',startDate:base.stat_date,endDate:base.stat_date})[0].endpoint,'/gateway/adviser/data');
+    assert.equal(metricService.getLatestDetailEndpoint('42','点评'),'/gateway/adviser/data');
+    assert.equal(metricService.getLatestDetailEndpoint('42','美团'),'');
     metricService.upsert({...base,is_mock:1,orders:999});
     metricService.upsert({...base,exposure:73},{preserveMissing:true});
     row=db.prepare('SELECT * FROM daily_metrics WHERE platform = ?').get('点评');

@@ -317,6 +317,16 @@
       </div>
     </div>
 
+    <div class="section-title" style="margin-top: 32px;">定时同步</div>
+    <div style="background: #292b2e; padding: 20px; border-radius: 8px;">
+      <label style="display: flex; align-items: center; gap: 8px; color: #e8eaed; font-size: 14px;">
+        <input type="checkbox" id="scheduleEnabled"> 每天 08:30 自动同步前一天经营数据
+      </label>
+      <div style="margin-top: 10px; font-size: 12px; color: #9aa0a6; line-height: 1.8;">按上海时间执行，只在 08:30 前后几分钟运行，其他时间不会补跑。需要应用保持运行，且商户后台已登录。</div>
+      <div id="scheduleStatus" style="margin-top: 10px; font-size: 12px; color: #c7cbd1; line-height: 1.8;">尚未执行过自动同步</div>
+      <button class="save-btn" style="margin-top: 12px;" onclick="saveSyncSchedule()">保存定时同步</button>
+    </div>
+
     <div class="section-title" style="margin-top: 32px;">数据备份与恢复</div>
     <div style="background: #292b2e; padding: 20px; border-radius: 8px; display: flex; gap: 16px;">
       <button class="add-btn" onclick="exportDatabase()">导出所有数据</button>
@@ -390,6 +400,7 @@
       try {
         const webhook = await ipcRenderer.invoke('setting-get', 'wecom_webhook')
         document.getElementById('wecomWebhook').value = webhook || ''
+        await loadSyncSchedule()
       } catch (error) {
         alert('读取企微设置失败: ' + error.message)
       }
@@ -404,6 +415,32 @@
         alert('保存企微设置失败: ' + error.message)
       }
     }
+
+    async function loadSyncSchedule() {
+      try {
+        const enabled = await ipcRenderer.invoke('setting-get', 'sync_schedule_enabled')
+        document.getElementById('scheduleEnabled').checked = enabled !== '0'
+        const status = await ipcRenderer.invoke('setting-get', 'sync_schedule_last_status')
+        if (status) document.getElementById('scheduleStatus').textContent = status
+      } catch (error) {
+        console.error('读取定时同步设置失败', error)
+      }
+    }
+
+    async function saveSyncSchedule() {
+      const enabled = document.getElementById('scheduleEnabled').checked ? '1' : '0'
+      try {
+        await ipcRenderer.invoke('setting-set', { key: 'sync_schedule_enabled', value: enabled })
+        alert(enabled ? '已开启定时同步：每天 08:30 自动同步前一天数据。' : '已关闭定时同步。')
+      } catch (error) {
+        alert('保存定时同步设置失败: ' + error.message)
+      }
+    }
+
+    ipcRenderer.on('sync-schedule-updated', (event, payload) => {
+      const node = document.getElementById('scheduleStatus')
+      if (node && payload?.status) node.textContent = payload.status
+    })
 
     // ========== 门店管理 ==========
 
