@@ -1,8 +1,43 @@
 const { app } = require('electron')
 const path = require('path')
+const fs = require('fs')
 
-// 强制指定 userData 目录为 multi-session-browser，确保数据库和 Session 数据不会因为重命名而发生变化
-app.setPath('userData', path.join(app.getPath('appData'), 'multi-session-browser'))
+// 数据目录（数据库 + 全部缓存）选择顺序：环境变量 > Windows D 盘 > 系统默认
+// 默认名保持 multi-session-browser，确保历史数据不会因为应用重命名而找不到
+const legacyUserDataDir = path.join(app.getPath('appData'), 'multi-session-browser')
+
+function resolveUserDataDir() {
+  const candidates = []
+  if (process.env.MEITUAN_HELPER_DATA) candidates.push(process.env.MEITUAN_HELPER_DATA)
+  if (process.platform === 'win32' && fs.existsSync('D:\\')) candidates.push('D:\\美团助手数据')
+  candidates.push(legacyUserDataDir)
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      return dir
+    } catch (err) {
+      console.warn(`[data] 数据目录不可用，跳过 ${dir}:`, err.message)
+    }
+  }
+  return legacyUserDataDir
+}
+
+const userDataDir = resolveUserDataDir()
+app.setPath('userData', userDataDir)
+app.setPath('sessionData', userDataDir)
+
+// 首次切换到新目录时，把旧目录的数据库（含 WAL）复制过来，避免升级后数据“丢失”。
+// 只迁移数据库；登录态和缓存会在新目录重新生成，需要时重新登录即可。
+if (path.resolve(userDataDir) !== path.resolve(legacyUserDataDir)) {
+  const sourceDb = path.join(legacyUserDataDir, 'app-data.db')
+  const targetDb = path.join(userDataDir, 'app-data.db')
+  if (!fs.existsSync(targetDb) && fs.existsSync(sourceDb)) {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(sourceDb + suffix)) fs.copyFileSync(sourceDb + suffix, targetDb + suffix)
+    }
+    console.log(`[data] 已将数据库从 ${legacyUserDataDir} 复制到 ${userDataDir}`)
+  }
+}
 
 const { BrowserWindow, BrowserView, ipcMain, session, Notification, powerMonitor } = require('electron')
 const { initDatabase, shopService, templateService, settingService, metricService, db } = require('./db')
@@ -335,7 +370,6 @@ ipcMain.handle('shop-template-delete', (event, id) => {
 
 // ========== 数据备份与恢复 ==========
 
-const fs = require('fs')
 const { dialog } = require('electron')
 
 ipcMain.handle('export-database', async (event) => {
