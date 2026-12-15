@@ -38,7 +38,7 @@ function registerAnalysisImage({ipcMain,BrowserWindow,dialog,getWindow}){
  })
  ipcMain.handle('analysis-export-overview-image',async(event,args)=>{
   const owner=getWindow()
-  if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从 AI 分析页下载对比总览')
+  if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从经营分析页下载对比总览')
   if(active.has(event.sender.id))throw Error('图片正在生成，请稍候')
   const report=args?.report,comparison=args?.comparison
   if(!report?.shop?.name||!labels[report.mode]||!comparison||!Array.isArray(comparison.metrics))throw Error('请先查询有效的对比总览')

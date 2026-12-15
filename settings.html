@@ -333,6 +333,20 @@
       <button class="add-btn" style="background: #c5221f;" onclick="importDatabase()">导入数据 (覆盖现有)</button>
     </div>
 
+    <div class="section-title" style="margin-top: 32px;">存储空间清理</div>
+    <div style="background: #292b2e; padding: 20px; border-radius: 8px;">
+      <label style="display: flex; align-items: center; gap: 8px; color: #e8eaed; font-size: 14px;">
+        <input type="checkbox" id="storageCleanupEnabled"> 启动时自动清理未使用的缓存（默认开启）
+      </label>
+      <div style="margin-top: 10px; font-size: 12px; color: #9aa0a6; line-height: 1.8;">优先清理旧版本留在 C 盘的历史缓存和浏览器分区，只保留数据库备份；同时清理当前数据目录里超过 1 天未使用的浏览器分区。</div>
+      <div id="storageInfo" style="margin-top: 10px; font-size: 12px; color: #c7cbd1; line-height: 1.8; white-space: pre-line;">正在计算存储占用...</div>
+      <div style="display: flex; gap: 12px; margin-top: 12px; align-items: center;">
+        <button class="save-btn" onclick="saveStorageCleanup()">保存设置</button>
+        <button class="add-btn" id="storageCleanupBtn" onclick="cleanupStorageNow()">立即清理</button>
+      </div>
+      <div id="storageStatus" style="margin-top: 10px; font-size: 12px; color: #c7cbd1; line-height: 1.8;"></div>
+    </div>
+
 
   </div>
 
@@ -643,6 +657,80 @@
       }
     }
 
+    async function loadStorageCleanup() {
+      try {
+        const enabled = await ipcRenderer.invoke('setting-get', 'storage_cleanup_enabled')
+        document.getElementById('storageCleanupEnabled').checked = enabled !== '0'
+      } catch (error) {
+        console.error('读取存储清理设置失败', error)
+      }
+      refreshStorageInfo()
+    }
+
+    async function refreshStorageInfo() {
+      const node = document.getElementById('storageInfo')
+      node.textContent = '正在计算存储占用...'
+      try {
+        const info = await ipcRenderer.invoke('storage-info')
+        const parts = [`当前数据目录：${info.currentDir}（占用 ${formatBytes(info.currentSize)}）`]
+        if (info.legacyDir) {
+          parts.push(info.legacyExists
+            ? `旧版 C 盘目录：${info.legacyDir}（占用 ${formatBytes(info.legacySize)}，清理时优先释放）`
+            : `旧版 C 盘目录：${info.legacyDir}（已不存在）`)
+        }
+        node.textContent = parts.join('\n')
+      } catch (error) {
+        node.textContent = '读取存储信息失败：' + (error.message || error)
+      }
+    }
+
+    function formatBytes(bytes) {
+      const value = Number(bytes) || 0
+      if (value < 1024) return value + ' B'
+      const units = ['KB', 'MB', 'GB', 'TB']
+      let size = value / 1024, index = 0
+      while (size >= 1024 && index < units.length - 1) { size /= 1024; index++ }
+      return (size >= 100 ? size.toFixed(0) : size.toFixed(1)) + ' ' + units[index]
+    }
+
+    async function saveStorageCleanup() {
+      const enabled = document.getElementById('storageCleanupEnabled').checked ? '1' : '0'
+      try {
+        await ipcRenderer.invoke('setting-set', { key: 'storage_cleanup_enabled', value: enabled })
+        alert(enabled ? '已开启：每次启动会优先清理旧版 C 盘缓存和未使用的浏览器分区。' : '已关闭启动自动清理。')
+      } catch (error) {
+        alert('保存存储清理设置失败: ' + error.message)
+      }
+    }
+
+    async function cleanupStorageNow() {
+      const button = document.getElementById('storageCleanupBtn')
+      const status = document.getElementById('storageStatus')
+      button.disabled = true
+      status.textContent = '正在清理未使用的空间...'
+      try {
+        const result = await ipcRenderer.invoke('storage-cleanup-now')
+        const legacy = result.legacyFreedBytes ? `，其中旧版 C 盘释放 ${formatBytes(result.legacyFreedBytes)}` : ''
+        if (result.freedBytes > 0) {
+          status.textContent = `已释放 ${formatBytes(result.freedBytes)} 空间${legacy}` + (result.errors?.length ? `（${result.errors.length} 项暂无法删除，可能正被占用）` : '')
+        } else {
+          status.textContent = result.errors?.length ? `没有可释放的空间（${result.errors.length} 项暂无法删除）` : '没有需要清理的空间'
+        }
+        refreshStorageInfo()
+      } catch (error) {
+        status.textContent = '清理失败：' + (error.message || error)
+      } finally {
+        button.disabled = false
+      }
+    }
+
+    ipcRenderer.on('storage-cleanup-updated', (event, result) => {
+      if (result?.freedBytes > 0) {
+        document.getElementById('storageStatus').textContent = `已自动清理 ${formatBytes(result.freedBytes)} 空间`
+        refreshStorageInfo()
+      }
+    })
+
     function escapeHtml(text) {
       const div = document.createElement('div')
       div.textContent = text
@@ -657,6 +745,7 @@
     // 初始化
     loadShops()
     loadGlobalSettings()
+    loadStorageCleanup()
   </script>
 </body>
 </html>

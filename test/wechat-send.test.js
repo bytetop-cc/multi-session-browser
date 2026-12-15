@@ -41,7 +41,7 @@ test('wechat send validates input and keeps the mapping when delivery fails',asy
  const tempDir=await fs.mkdtemp(path.join(os.tmpdir(),'wechat-send-'));
  try{
   const {handlers,owner,settings}=setup({tempDir,deliver:async()=>{throw Error('未能操作微信')}});
-  await assert.rejects(handlers['wechat-send-overview']({sender:{id:8}},{shopName:'测试店',groupName:'群',report,comparison}),/AI 分析页/);
+  await assert.rejects(handlers['wechat-send-overview']({sender:{id:8}},{shopName:'测试店',groupName:'群',report,comparison}),/经营分析页/);
   await assert.rejects(handlers['wechat-send-overview']({sender:owner.webContents},{shopName:'测试店',groupName:' ',report,comparison}),/微信群名称/);
   await assert.rejects(handlers['wechat-send-overview']({sender:owner.webContents},{shopName:'测试店',groupName:'群',report,comparison:{}}),/有效的对比总览/);
   await assert.rejects(handlers['wechat-send-overview']({sender:owner.webContents},{shopName:'测试店',groupName:'新群',report,comparison}),/未能操作微信/);

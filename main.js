@@ -44,6 +44,7 @@ const { initDatabase, shopService, templateService, settingService, metricServic
 const { AutoHelper } = require('./auto-helper')
 const { readReviewFilterDebug } = require('./iframe-bridge')
 const { parseGradeModule, parseScoreDetail } = require('./growth-metrics')
+const { runCleanup, getStorageInfo, partitionDirName } = require('./data-cleanup')
 
 let mainWindow = null
 let settingsWindow = null
@@ -56,6 +57,57 @@ const reportTaskError=createTaskErrorReporter({send:notice=>{
     if(window&&!window.isDestroyed())window.webContents.send('task-api-error',notice);
   }
 }});
+
+let storageCleanupRunning = false
+
+function activePartitionNames() {
+  return [...tabs.values()].map(tab => tab.partition).filter(Boolean)
+}
+
+async function performStorageCleanup() {
+  if (storageCleanupRunning) throw new Error('正在清理存储空间，请稍候')
+  storageCleanupRunning = true
+  try {
+    const result = await runCleanup({
+      currentDir: userDataDir,
+      legacyDir: legacyUserDataDir,
+      keepPartitions: activePartitionNames()
+    })
+    if (result.freedBytes > 0 || result.errors.length > 0) {
+      console.log(`[data] 清理完成：释放 ${result.freedBytes} 字节（历史目录 ${result.legacyFreedBytes}，当前目录 ${result.currentFreedBytes}）` + (result.errors.length ? `，失败 ${result.errors.length} 项` : ''))
+    }
+    for (const window of [settingsWindow, mainWindow]) {
+      if (window && !window.isDestroyed()) window.webContents.send('storage-cleanup-updated', result)
+    }
+    return result
+  } finally {
+    storageCleanupRunning = false
+  }
+}
+
+function startStorageCleanupOnBoot() {
+  const enabled = settingService.get('storage_cleanup_enabled')
+  if (enabled === '0') return
+  if (enabled == null) settingService.set('storage_cleanup_enabled', '1')
+  // 启动后延迟异步清理，避免阻塞窗口加载；历史 C 盘目录由 runCleanup 优先处理。
+  setTimeout(() => {
+    performStorageCleanup().catch(error => console.warn('[data] 启动清理失败:', error.message))
+  }, 3000)
+}
+
+async function cleanupClosedTabPartition(partition) {
+  if (!partition) return
+  try {
+    const tabSession = session.fromPartition(partition)
+    await Promise.allSettled([tabSession.clearCache(), tabSession.clearStorageData()])
+  } catch (_) {}
+  try {
+    const dir = path.join(userDataDir, 'Partitions', partitionDirName(partition))
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 })
+  } catch (error) {
+    console.warn(`[data] 关闭标签后清理分区失败 ${partition}:`, error.message)
+  }
+}
 
 /** 弹窗显示时曾从窗口摘下 BrowserView，关闭时需挂回 */
 let shellModalHidingViews = false
@@ -174,6 +226,7 @@ ipcMain.handle('close-tab', (event, tabId) => {
     mainWindow.removeBrowserView(tab.view)
     tab.view.webContents.destroy()
     tabs.delete(tabId)
+    cleanupClosedTabPartition(tab.partition)
   }
 })
 
@@ -267,9 +320,10 @@ ipcMain.handle('shell-modal-set', (event, { open }) => {
 
 app.whenReady().then(() => {
   initDatabase()
-  require('./analysis-main').registerAnalysis({ app, db, ipcMain, BrowserWindow, safeStorage: require('electron').safeStorage, metricService, settingService })
+  require('./analysis-main').registerAnalysis({ app, db, ipcMain, BrowserWindow, metricService, settingService })
   createMainWindow()
   startSyncScheduler()
+  startStorageCleanupOnBoot()
   powerMonitor.on('resume',()=>checkScheduledSync())
 })
 
@@ -326,6 +380,14 @@ ipcMain.handle('setting-get', (event, key) => {
 
 ipcMain.handle('setting-set', (event, { key, value }) => {
   return settingService.set(key, value)
+})
+
+ipcMain.handle('storage-info', () => {
+  return getStorageInfo({ currentDir: userDataDir, legacyDir: legacyUserDataDir })
+})
+
+ipcMain.handle('storage-cleanup-now', () => {
+  return performStorageCleanup()
 })
 
 // ========== 门店 CRUD ==========
@@ -1356,16 +1418,24 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
           })()
         `;
       for(let overviewAttempt=0;overviewAttempt<2;overviewAttempt++){
+        let candidate = null;
         try {
-          overviewResponse = await tab.view.webContents.executeJavaScript(overviewScript);
+          candidate = await tab.view.webContents.executeJavaScript(overviewScript);
         } catch (e) {
           overviewFailure=e.message;
-          overviewResponse=null;
           console.error(`[数据分析] 调用 ${displayName} (${platformName}) overview 接口失败:`, e.message);
         }
-        if(overviewResponse && !overviewResponse._syncError) break;
-        if(overviewResponse?._permissionDenied) break;
-        if(overviewAttempt===0) await new Promise(r=>setTimeout(r,1500));
+        // 先保留有效响应，再判断是否缺少评价组件需要重试，避免第二次失败覆盖第一次成功结果。
+        if(candidate && !candidate._syncError){
+          if(!overviewResponse || require('./simple-board').overviewReviewMissing(overviewResponse)) overviewResponse = candidate;
+          if(!require('./simple-board').overviewReviewMissing(candidate)) break;
+        } else if(candidate?._permissionDenied){
+          if(!overviewResponse) overviewResponse = candidate;
+          break;
+        } else if(candidate?._syncError){
+          overviewFailure = candidate._syncError;
+        }
+        if(overviewAttempt===0) await new Promise(r=>setTimeout(r, overviewResponse?800:1500));
       }
 
       const overviewDeniedReason = overviewResponse?._permissionDenied && overviewResponse._statusText ? String(overviewResponse._statusText) : '';
@@ -1401,16 +1471,23 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
             try {
               const metrics = require('./simple-board').parseSimpleBoard(simple, platformName);
               if (!Object.keys(metrics).length) throw new Error('简版看板没有有效经营指标');
-              // 评价概览不支持历史日期，仅补昨日星级，不把累计评价数当作新增数。
+              // 评价概览不支持历史日期，仅补昨日星级，不把累计评价数当作新增数；接口偶发失败时重试一次。
               if (dateStr === require('./simple-board').shanghaiYesterday()) {
                 try {
-                  const reviewOverview = await tab.view.webContents.executeJavaScript(
-                    '(async () => {try {' +
-                    'const response=await fetch("/gateway/merchant/review/overview?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
-                    'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
-                    JSON.stringify(JSON.stringify({platform:platformVal,shopIds:[shopId]})) +
-                    '});return response.ok?await response.json():null;}catch(_){return null;}})()'
-                  );
+                  let reviewOverview = null;
+                  for (let reviewAttempt = 0; reviewAttempt < 2; reviewAttempt++) {
+                    try {
+                      reviewOverview = await tab.view.webContents.executeJavaScript(
+                        '(async () => {try {' +
+                        'const response=await fetch("/gateway/merchant/review/overview?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
+                        'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
+                        JSON.stringify(JSON.stringify({platform:platformVal,shopIds:[shopId]})) +
+                        '});return response.ok?await response.json():null;}catch(_){return null;}})()'
+                      );
+                    } catch (_) { reviewOverview = null; }
+                    if (require('./simple-board').parseReviewOverviewStar(reviewOverview) !== null) break;
+                    if (reviewAttempt === 0) await new Promise(r => setTimeout(r, 800));
+                  }
                   const star = require('./simple-board').parseReviewOverviewStar(reviewOverview);
                   if (star !== null) {
                     metrics.star = star;
@@ -1418,14 +1495,22 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
                   }
                 } catch (_) { /* 补充失败保留简版看板或已有星级，不中断同步。 */ }
                 try {
-                  const recentStats = await tab.view.webContents.executeJavaScript(
-                    '(async () => {try {' +
-                    'const response=await fetch("/gateway/merchant/review/recentStats?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
-                    'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
-                    JSON.stringify(JSON.stringify({platform:platformVal,dateScope:1,shopIds:[shopId]})) +
-                    '});return response.ok?await response.json():null;}catch(_){return null;}})()'
-                  );
-                  const reviewMetrics = require('./simple-board').parseRecentReviewStats(recentStats);
+                  let recentStats = null;
+                  let reviewMetrics = {};
+                  for (let reviewAttempt = 0; reviewAttempt < 2; reviewAttempt++) {
+                    try {
+                      recentStats = await tab.view.webContents.executeJavaScript(
+                        '(async () => {try {' +
+                        'const response=await fetch("/gateway/merchant/review/recentStats?yodaReady=h5&csecplatform=4&csecversion=4.3.0",{' +
+                        'method:"POST",credentials:"include",signal:AbortSignal.timeout(15000),headers:{"Content-Type":"application/json"},body:' +
+                        JSON.stringify(JSON.stringify({platform:platformVal,dateScope:1,shopIds:[shopId]})) +
+                        '});return response.ok?await response.json():null;}catch(_){return null;}})()'
+                      );
+                    } catch (_) { recentStats = null; }
+                    reviewMetrics = require('./simple-board').parseRecentReviewStats(recentStats);
+                    if (Object.keys(reviewMetrics).length) break;
+                    if (reviewAttempt === 0) await new Promise(r => setTimeout(r, 800));
+                  }
                   Object.assign(metrics,reviewMetrics);
                   if (Object.keys(reviewMetrics).length) simple.recentStatsSupplement = recentStats;
                 } catch (_) { /* 评价补充失败不影响经营数据，也不覆盖已有记录。 */ }
@@ -1487,9 +1572,6 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
       let verifyAmount = 0;
       let verifyCoupons = 0;
       let star = 0;
-      let newReviews = null;
-      let newBadReviews = 0;
-      let badReplyRate = 0;
       let askUserCnt;
       let avgReplyDuration;
 
@@ -1527,31 +1609,7 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
           }
         }
 
-        // 4. 评价分析 (reviewSummaryPC)
-        if (component.componentId === 'reviewSummaryPC' && Array.isArray(body)) {
-          for (const it of body) {
-            const valStr = String(it.value);
-            let val = 0;
-            if (valStr.includes('%')) {
-              val = parseFloat(valStr) / 100;
-            } else {
-              val = parseFloat(valStr.replace(/,/g, '')) || 0;
-            }
-
-            if (it.variable === 'review_new_cnt') {
-              const count = valStr.trim().replace(/,/g, '');
-              newReviews = /^\d+$/.test(count) ? Number(count) : null;
-            }
-            if (it.variable === 'bad_review_new_cnt') newBadReviews = val;
-            if (it.variable === 'bad_review_reply_rate') {
-              if (valStr === '--') {
-                badReplyRate = 0;
-              } else {
-                badReplyRate = val;
-              }
-            }
-          }
-        }
+        // 4. 评价分析 (reviewSummaryPC) 由 parseOverviewReviewMetrics 统一解析：缺失/占位符不写库以保留已有值。
 
         // 5. 星级分析 (starSummaryPC)
         if (component.componentId === 'starSummaryPC' && Array.isArray(body)) {
@@ -1576,7 +1634,8 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
         }
       }
 
-      // 保存到本地 SQLite 数据库
+      // 保存到本地 SQLite 数据库（评价字段仅在有有效值时写入，缺失时由 preserveMissing 保留旧值）
+      const reviewMetrics = require('./simple-board').parseOverviewReviewMetrics(mdaData);
       try {
         metricService.upsert({
           shop_id: String(shopId),
@@ -1592,9 +1651,7 @@ async function executeDataAnalysis(tab, customDateStr = null, options = {}) {
           verify_amount: verifyAmount,
           verify_coupons: verifyCoupons,
           star,
-          new_reviews: newReviews,
-          new_bad_reviews: newBadReviews,
-          bad_reply_rate: badReplyRate,
+          ...reviewMetrics,
           ...(askUserCnt !== undefined ? { ask_user_cnt: askUserCnt } : {}),
           ...(avgReplyDuration !== undefined ? { avg_reply_duration: avgReplyDuration } : {}),
           ...customerMetrics

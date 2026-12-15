@@ -59,7 +59,7 @@ test('Excel IPC validates owner, handles cancel/failure and saves chosen xlsx pa
   const owner={isDestroyed:()=>false,webContents:{id:7}};
   registerAnalysisExcel({ipcMain:{handle:(name,fn)=>{assert.equal(name,'analysis-export-excel');handler=fn;}},getWindow:()=>owner,dialog:{showSaveDialog:async()=>{dialogCalls++;return choice;}}});
   const event={sender:owner.webContents},args={report:fixture()};
-  await assert.rejects(handler({sender:{id:8}},args),/AI 分析页/);
+  await assert.rejects(handler({sender:{id:8}},args),/经营分析页/);
   await assert.rejects(handler(event,{report:{}}),/有效/);
   assert.equal(dialogCalls,0);
   assert.deepEqual(await handler(event,args),{canceled:true});

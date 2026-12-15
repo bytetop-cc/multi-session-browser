@@ -29,6 +29,7 @@
     },
     "files": [
       "main.js",
+      "data-cleanup.js",
       "simple-board.js",
       "growth-metrics.js",
       "task-error-notice.js",
@@ -42,6 +43,7 @@
       "docs/**/*",
       "analysis.html",
       "analysis-core.js",
+      "analysis-formula.js",
       "analysis-service.js",
       "analysis-main.js",
       "report-assets/**/*",

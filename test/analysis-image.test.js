@@ -29,7 +29,7 @@ test('overview image export captures the hidden page and writes the chosen png p
 });
 test('overview image export validates the owner, comparison and cancel path',async()=>{
  const {handlers,owner,created}=setup({canceled:true});
- await assert.rejects(handlers['analysis-export-overview-image']({sender:{id:8}},{report,comparison}),/AI 分析页/);
+ await assert.rejects(handlers['analysis-export-overview-image']({sender:{id:8}},{report,comparison}),/经营分析页/);
  await assert.rejects(handlers['analysis-export-overview-image']({sender:owner.webContents},{report,comparison:{}}),/有效的对比总览/);
  assert.equal(created(),null);
  assert.deepEqual(await handlers['analysis-export-overview-image']({sender:owner.webContents},{report,comparison}),{canceled:true});

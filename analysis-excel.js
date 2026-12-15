@@ -155,7 +155,7 @@ function registerAnalysisExcel({ipcMain,dialog,getWindow}) {
   const active=new Set();
   ipcMain.handle('analysis-export-excel',async(event,args)=>{
     const owner=getWindow();
-    if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从 AI 分析页导出报表');
+    if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从经营分析页导出报表');
     if(active.has(event.sender.id))throw Error('Excel 正在导出，请稍候');
     const report=args?.report;validateReport(report);
     if(JSON.stringify(report).length>20*1024*1024)throw Error('报表数据过大，请缩短统计周期');

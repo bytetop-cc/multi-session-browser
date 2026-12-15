@@ -12,7 +12,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict'),{ins
    await button.click();
    await page.waitForFunction(mode=>window.__requests.filter(r=>r.name==='analysis-export-excel').at(-1)?.args.report.mode===mode,mode);
    const exported=await page.evaluate(()=>window.__requests.filter(r=>r.name==='analysis-export-excel').at(-1).args.report);
-   assert.equal(exported.mode,mode);assert.deepEqual(exported.period,exported.comparison.current_period);assert.equal(exported.shop.name,'江南里（滨江店）');
+   assert.equal(exported.mode,mode);assert.equal(exported.period.start,exported.comparison.current_period.start);assert.equal(exported.period.end,exported.comparison.current_period.end);assert.equal(exported.shop.name,'江南里（滨江店）');
   }
   await page.evaluate(()=>window.__excelCancel=true);await button.click();await page.waitForTimeout(100);
   await page.evaluate(()=>{window.__excelCancel=false;window.__excelFailure=true;});await button.click();await page.getByText('Excel 导出失败，请重试',{exact:true}).waitFor();

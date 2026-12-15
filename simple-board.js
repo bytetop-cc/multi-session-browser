@@ -41,4 +41,51 @@ function parseRecentReviewStats(response) {
   }
   return metrics;
 }
-module.exports = { parseSimpleBoard, shanghaiYesterday, parseReviewOverviewStar, parseRecentReviewStats };
+// 解析经营概览里的评价组件：只返回接口真正给出的有效值，缺失或 "--" 不返回，
+// 让上层 preserveMissing 合并时保留数据库里已有的评价数据，避免偶发空值把旧数据覆盖掉。
+function parseOverviewReviewMetrics(data) {
+  const metrics = {};
+  if (!Array.isArray(data)) return metrics;
+  const component = data.find(item => item?.componentId === 'reviewSummaryPC' && Array.isArray(item.body));
+  if (!component) return metrics;
+  const parseCount = raw => {
+    const text = String(raw ?? '').trim().replace(/,/g, '');
+    if (!/^\d+$/.test(text)) return null;
+    const value = Number(text);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  };
+  const parseRate = raw => {
+    const text = String(raw ?? '').trim();
+    if (!text || text === '--') return null;
+    if (text.endsWith('%')) {
+      const value = Number(text.slice(0, -1).trim());
+      return Number.isFinite(value) && value >= 0 && value <= 100 ? value / 100 : null;
+    }
+    const value = Number(text.replace(/,/g, ''));
+    if (!Number.isFinite(value) || value < 0) return null;
+    if (value <= 1) return value;
+    if (value <= 100) return value / 100;
+    return null;
+  };
+  for (const item of component.body) {
+    if (!item) continue;
+    if (item.variable === 'review_new_cnt') {
+      const value = parseCount(item.value);
+      if (value !== null) metrics.new_reviews = value;
+    } else if (item.variable === 'bad_review_new_cnt') {
+      const value = parseCount(item.value);
+      if (value !== null) metrics.new_bad_reviews = value;
+    } else if (item.variable === 'bad_review_reply_rate') {
+      const value = parseRate(item.value);
+      if (value !== null) metrics.bad_reply_rate = value;
+    }
+  }
+  return metrics;
+}
+// 概览响应缺少评价组件（或被截断成非数组 body）时视为偶发不完整，可重试一次。
+function overviewReviewMissing(response) {
+  const list = Array.isArray(response?.data) ? response.data : [];
+  const component = list.find(item => item && (item.componentId === 'reviewSummaryPC' || item.uniqueMarker === 'reviewSummaryPC'));
+  return !component || !Array.isArray(component.body);
+}
+module.exports = { parseSimpleBoard, shanghaiYesterday, parseReviewOverviewStar, parseRecentReviewStats, parseOverviewReviewMetrics, overviewReviewMissing };

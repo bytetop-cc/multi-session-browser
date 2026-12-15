@@ -1,7 +1,7 @@
 const path=require('node:path')
 const fs=require('node:fs/promises')
 const os=require('node:os')
-const {execFile}=require('node:child_process')
+const {execFile,spawn}=require('node:child_process')
 const {captureOverview}=require('./analysis-image')
 const labels={daily:'日报',weekly:'周报',monthly:'月报'}
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -30,6 +30,55 @@ function runPowerShell(script,timeout=60000){
   }
   resolve(String(stdout||'').trim())
  }))
+}
+function decodeOutput(buffer){
+ const text=Buffer.isBuffer(buffer)?buffer:Buffer.from(String(buffer||''))
+ const utf8=text.toString('utf8')
+ if(!utf8.includes('�'))return utf8
+ try{return new TextDecoder('gbk').decode(text)}catch(_){return utf8}
+}
+// 用 spawn 流式读取 PowerShell 输出，实时解析阶段标记回传前端进度，并能识别发送流程中断。
+function runPowerShellStream(script,{timeout=60000,onStage,env,stagePrefix='@@WECHAT_STAGE:'}={}){
+ return new Promise((resolve,reject)=>{
+  const child=spawn('powershell.exe',['-NoProfile','-NonInteractive','-STA','-WindowStyle','Hidden','-Command',script],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',...env}})
+  const stdout=[],stderr=[]
+  let pending='',settled=false,timer=null
+  const finish=(error,value)=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);error?reject(error):resolve(value)}
+  const handleText=value=>{
+   const line=String(value||'').trim()
+   if(!line||!stagePrefix||!line.startsWith(stagePrefix))return
+   const stage=line.slice(stagePrefix.length).trim()
+   if(stage)try{onStage?.(stage)}catch(_){}
+  }
+  const consume=chunk=>{
+   pending+=decodeOutput(chunk)
+   const lines=pending.split(/\r?\n/)
+   pending=lines.pop()||''
+   for(const line of lines)handleText(line)
+  }
+  child.stdout.on('data',chunk=>{stdout.push(chunk);consume(chunk)})
+  child.stderr.on('data',chunk=>stderr.push(chunk))
+  child.on('error',error=>{
+   if(error?.code==='ENOENT')return finish(Error('无法启动 PowerShell：请确认系统组件可用后重试'))
+   finish(error)
+  })
+  child.on('close',code=>{
+   if(pending){handleText(pending);pending=''}
+   const errText=decodeOutput(Buffer.concat(stderr)).trim()
+   const outText=decodeOutput(Buffer.concat(stdout)).trim()
+   if(code!==0){
+    const message=errText||outText||('PowerShell 退出码 '+code)
+    if(/AppActivate|MainWindowHandle|Get-Process|未能找到微信|未能启动微信|未能打开微信窗口|未能激活微信窗口/i.test(message))return finish(Error('未能打开微信窗口：请确认微信已登录，且微信主窗口可以正常显示后重试'))
+    if(/SendKeys|SendWait/i.test(message))return finish(Error('无法模拟微信快捷键：请确认微信窗口可以正常输入后重试'))
+    return finish(Error('发送到微信群失败：'+message))
+   }
+   finish(null,{stdout:outText,stderr:errText})
+  })
+  timer=setTimeout(()=>{
+   try{child.kill()}catch(_){}
+   finish(Error('操作微信超时：请确认微信主窗口可以正常打开后重试'))
+  },timeout)
+ })
 }
 function openApp(name){
  return new Promise((resolve,reject)=>execFile('open',['-a',name],error=>error?reject(error):resolve()))
@@ -251,23 +300,78 @@ Start-Sleep -Milliseconds 400
 Start-Sleep -Milliseconds 1200
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 `
-async function sendWindows({groupName,image,clipboard}){
+// 单进程完成 打开微信 → 搜索群 → 把本地图片放进剪贴板 → 粘贴 → 发送，
+// 每个阶段输出 @@WECHAT_STAGE:<name>，Node 侧据此回传进度并确认流程走完。
+const WIN_SEND=WIN_BOOTSTRAP+String.raw`
+[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing
+function Write-Stage([string]$name) {
+ [Console]::Out.WriteLine('@@WECHAT_STAGE:' + $name)
+ [Console]::Out.Flush()
+}
+Write-Stage 'activate'
+Show-WeChat
+Start-Sleep -Milliseconds 700
+Write-Stage 'search'
+[System.Windows.Forms.SendKeys]::SendWait('^f')
+Start-Sleep -Milliseconds 800
+[System.Windows.Forms.SendKeys]::SendWait('^a')
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+Start-Sleep -Milliseconds 1300
+Write-Stage 'open-group'
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+Start-Sleep -Milliseconds 1500
+Write-Stage 'paste-image'
+if([string]::IsNullOrWhiteSpace($env:WECHAT_SEND_IMAGE) -or -not (Test-Path -LiteralPath $env:WECHAT_SEND_IMAGE)){ throw '未能读取待发送的对比总览图片' }
+$image=[System.Drawing.Image]::FromFile($env:WECHAT_SEND_IMAGE)
+try { [System.Windows.Forms.Clipboard]::SetImage($image) } finally { $image.Dispose() }
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+Start-Sleep -Milliseconds 1200
+Write-Stage 'send'
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+Start-Sleep -Milliseconds 400
+Write-Stage 'done'
+`
+const WINDOWS_STAGE_TEXT={
+ activate:'正在打开并激活微信窗口…',
+ search:'正在搜索微信群…',
+ 'open-group':'正在进入微信群会话…',
+ 'paste-image':'正在粘贴对比总览图片…',
+ send:'正在发送图片…',
+ done:'微信已执行发送'
+}
+async function sendWindows({groupName,image,clipboard,imagePath,onProgress}){
+ const stages=new Set()
+ const report=stage=>{if(stage&&WINDOWS_STAGE_TEXT[stage])onProgress?.(WINDOWS_STAGE_TEXT[stage])}
+ if(imagePath){
+  onProgress?.(WINDOWS_STAGE_TEXT.activate)
+  clipboard.writeText(groupName)
+  await runPowerShellStream(WIN_SEND,{env:{WECHAT_SEND_IMAGE:imagePath},onStage:stage=>{stages.add(stage);report(stage)}})
+  if(!stages.has('done'))throw Error('微信发送流程未完整执行，请重试')
+  onProgress?.(`已向微信群「${groupName}」发送图片`)
+  return {stages:[...stages]}
+ }
+ // 兼容没有本地图片路径的调用：沿用两步脚本
  clipboard.writeText(groupName)
  await runPowerShell(WIN_ACTIVATE)
  await sleep(1600)
  clipboard.writeImage(image)
  await runPowerShell(WIN_PASTE)
+ return {stages:[]}
 }
 // 搜索群名 → 打开会话 → 粘贴图片 → 发送。
-async function sendToWeChat({groupName,image,clipboard,platform=process.platform}){
- if(platform==='win32')return sendWindows({groupName,image,clipboard})
+async function sendToWeChat({groupName,image,clipboard,platform=process.platform,imagePath,onProgress}){
+ if(platform==='win32')return sendWindows({groupName,image,clipboard,imagePath,onProgress})
  if(platform!=='darwin')throw Error('发送微信群目前支持 macOS 和 Windows')
  const {systemPreferences}=require('electron')
  if(!systemPreferences.isTrustedAccessibilityClient(false)){
   systemPreferences.isTrustedAccessibilityClient(true)
   throw Error('请在 系统设置 → 隐私与安全性 → 辅助功能 中勾选本应用后重试')
  }
+ onProgress?.('正在打开微信…')
  await activateWeChat()
+ onProgress?.('正在搜索微信群…')
  const processName=quote(await detectWeChatProcess())
  clipboard.writeText(groupName)
  await runOsa(`tell application "System Events"
@@ -283,6 +387,7 @@ async function sendToWeChat({groupName,image,clipboard,platform=process.platform
   end tell
  end tell`)
  await sleep(1600)
+ onProgress?.('正在粘贴并发送对比总览图片…')
  clipboard.writeImage(image)
  await runOsa(`tell application "System Events"
   tell process "${processName}"
@@ -292,6 +397,7 @@ async function sendToWeChat({groupName,image,clipboard,platform=process.platform
    key code 36
   end tell
  end tell`)
+ onProgress?.(`已向微信群「${groupName}」发送图片`)
 }
 function sanitizeName(value){
  return Array.from(String(value||'')).map(c=>c.charCodeAt(0)<32||'<>:"/\\|?*'.includes(c)?'_':c).join('').slice(0,120)||'对比总览'
@@ -301,14 +407,14 @@ function registerWechatSend({ipcMain,BrowserWindow,getWindow,settingService,clip
  const groupKey=shopName=>'wechat_group:'+shopName
  ipcMain.handle('wechat-group-get',(event,args)=>{
   const owner=getWindow()
-  if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从 AI 分析页发送微信群')
+  if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从经营分析页发送微信群')
   const shopName=String(args?.shopName||'').trim()
   if(!shopName)return ''
   return settingService.get(groupKey(shopName))||''
  })
  ipcMain.handle('wechat-send-overview',async(event,args)=>{
   const owner=getWindow()
-  if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从 AI 分析页发送微信群')
+  if(!owner||owner.isDestroyed()||event.sender!==owner.webContents)throw Error('请从经营分析页发送微信群')
   if(active.has(event.sender.id))throw Error('正在发送微信群，请稍候')
   const shopName=String(args?.shopName||'').trim(),groupName=String(args?.groupName||'').trim(),comparison=args?.comparison,report=args?.report
   if(!shopName)throw Error('请先选择门店')
@@ -316,6 +422,12 @@ function registerWechatSend({ipcMain,BrowserWindow,getWindow,settingService,clip
   if(groupName.length>80)throw Error('微信群名称过长')
   if(!report?.shop?.name||!labels[report.mode]||!comparison||!Array.isArray(comparison.metrics))throw Error('请先查询有效的对比总览')
   if(JSON.stringify(comparison).length>20*1024*1024)throw Error('报表数据过大，请缩短统计周期')
+  const announce=text=>{
+   try{
+    const sender=event?.sender
+    if(sender&&typeof sender.send==='function'&&!sender.isDestroyed?.())sender.send('wechat-send-progress',{text})
+   }catch(_){}
+  }
   active.add(event.sender.id)
   try{
    // 先记住门店与微信群的映射，即使发送失败下次也能自动带出。
@@ -328,11 +440,11 @@ function registerWechatSend({ipcMain,BrowserWindow,getWindow,settingService,clip
    const filePath=path.join(tempDir,'meituan-helper-overview',`${sanitizeName(shopName)}_${labels[report.mode]}_${periods.at(-1)?.end||report.period?.end||Date.now()}.png`)
    await fs.mkdir(path.dirname(filePath),{recursive:true})
    await fs.writeFile(filePath,png)
-   await deliver({groupName,image,clipboard})
+   await deliver({groupName,image,clipboard,imagePath:filePath,onProgress:announce})
    return {success:true,groupName,filePath}
   }catch(error){
    throw error instanceof Error?error:friendlyError(error)
   }finally{active.delete(event.sender.id)}
  })
 }
-module.exports={registerWechatSend,sendToWeChat,_windowsScripts:{activate:WIN_ACTIVATE,paste:WIN_PASTE}}
+module.exports={registerWechatSend,sendToWeChat,_windowsScripts:{activate:WIN_ACTIVATE,paste:WIN_PASTE,send:WIN_SEND}}

@@ -33,8 +33,9 @@ test('simple board maps people, coupons, original amounts and platform-specific 
   data.data[2].success=false;
   assert.deepEqual(parseSimpleBoard(data,'点评'),{verify_amount:1240.5});
 });
-async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,noRightsShop=false,date='2026-11-07',statsStatus=200,statsResponse={code:200,success:true,data:{newReviewCount:0,newGoodReviewCount:0,newBadReviewCount:0,badReviewReplyPercent:'0.00%'}},reviewStatus=200,reviewResponse={code:200,success:true,data:{star:'4.9',totalReviewCount:69}},latestEndpoint='',overviewData=null,customerData=null}={}) {
+async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,noRightsShop=false,date='2026-11-07',statsStatus=200,statsResponse={code:200,success:true,data:{newReviewCount:0,newGoodReviewCount:0,newBadReviewCount:0,badReviewReplyPercent:'0.00%'}},reviewStatus=200,reviewResponse={code:200,success:true,data:{star:'4.9',totalReviewCount:69}},latestEndpoint='',overviewData=null,overviewSequence=null,statsSequence=null,customerData=null}={}) {
   const requests=[],saved=[],details=[],refunds=[],notices=[];
+  const overviewCalls={},statsCalls={};
   const context=vm.createContext({console:{log(){},error(){},warn(){}},URLSearchParams,require:name=> {assert.equal(name,'./simple-board');return {...simpleBoard,shanghaiYesterday:()=> '2026-11-08'}},
     parseGradeModule:()=>({gradeName:'铜牌',gradeValue:1,gradeExpire:null}),parseScoreDetail:()=>64.7,
     abortRangeSync:false,shopService:{getAll:()=> [{name:'测试店'}]},mainWindow:null,setTimeout:fn=> fn(),
@@ -48,9 +49,25 @@ async function sync({status=401,businessCode=401,simpleStatus=200,empty=false,no
     if(code.includes('querycallrecordlist'))return 0;
     return vm.runInNewContext(code,{AbortSignal,fetch:async (url,options)=> {
       requests.push({url,options});
-      if(url.startsWith('/gateway/merchant/review/recentStats?'))return {ok:statsStatus===200,json:async()=>statsResponse};
+      if(url.startsWith('/gateway/merchant/review/recentStats?')){
+        if(statsSequence){
+          const platform=JSON.parse(options.body).platform;
+          const idx=statsCalls[platform]||0;statsCalls[platform]=idx+1;
+          const item=statsSequence[Math.min(idx,statsSequence.length-1)];
+          return {ok:(item.status??200)===200,json:async()=>item.response};
+        }
+        return {ok:statsStatus===200,json:async()=>statsResponse};
+      }
       if(url.startsWith('/gateway/merchant/review/overview?'))return {ok:reviewStatus===200,json:async()=>reviewResponse};
-      if(url.startsWith('/mda/v5/overview')&&overviewData)return {status:200,ok:true,json:async()=>overviewData,text:async()=>JSON.stringify(overviewData)};
+      if(url.startsWith('/mda/v5/overview')&&(overviewData||overviewSequence)){
+        let body=overviewData;
+        if(overviewSequence){
+          const platform=new URLSearchParams(String(options?.body||'')).get('platform')||'0';
+          const idx=overviewCalls[platform]||0;overviewCalls[platform]=idx+1;
+          body=overviewSequence[Math.min(idx,overviewSequence.length-1)];
+        }
+        return {status:200,ok:true,json:async()=>body,text:async()=>JSON.stringify(body)};
+      }
       if(url.startsWith('/mda/v5/trade')&&status===200&&businessCode===200){const body={code:200,success:true,data:[{componentId:'tradeOptionSummaryPC',body:[{name:'退款券数',value:'0'},{name:'退款金额（原价）',value:'0'}]}]};return {status:200,ok:true,json:async()=>body,text:async()=>JSON.stringify(body)};}
       const requestUrl=new URL(url,'https://e.dianping.com');
       const pageType=requestUrl.searchParams.get('pageType');
@@ -201,7 +218,8 @@ test('overview saves online consultation users and average reply duration per pl
     assert.equal(item.row.avg_reply_duration,'14.7秒');
     assert.equal(item.options.preserveMissing,true);
   }
-  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,2);
+  // 缺少评价组件会触发一次重试，因此每个平台 2 次 overview 请求。
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,4);
 });
 
 test('overview consultation unknowns are null and a missing component omits the fields', async () => {
@@ -216,6 +234,73 @@ test('overview consultation unknowns are null and a missing component omits the 
   const missing=await sync({status:200,businessCode:200,overviewData:noIm,date:'2026-11-03'});
   assert.equal(Object.hasOwn(missing.saved[0].row,'ask_user_cnt'),false);
   assert.equal(Object.hasOwn(missing.saved[0].row,'avg_reply_duration'),false);
+});
+
+test('overview review metrics omit missing or placeholder values so existing DB values are kept',()=>{
+  const {parseOverviewReviewMetrics,overviewReviewMissing}=simpleBoard;
+  assert.deepEqual(parseOverviewReviewMetrics([{componentId:'reviewSummaryPC',body:[
+    {variable:'review_new_cnt',value:'1,234'},
+    {variable:'bad_review_new_cnt',value:'2'},
+    {variable:'bad_review_reply_rate',value:'50.00%'}
+  ]}]),{new_reviews:1234,new_bad_reviews:2,bad_reply_rate:0.5});
+  assert.deepEqual(parseOverviewReviewMetrics([{componentId:'reviewSummaryPC',body:[
+    {variable:'review_new_cnt',value:'--'},
+    {variable:'bad_review_new_cnt',value:'--'},
+    {variable:'bad_review_reply_rate',value:'--'}
+  ]}]),{});
+  assert.deepEqual(parseOverviewReviewMetrics([{componentId:'imSummaryPC',body:[]}]),{});
+  assert.equal(overviewReviewMissing({code:200,success:true,data:[{componentId:'trafficSummaryLineTrade',body:[]}]}),true);
+  assert.equal(overviewReviewMissing({code:200,success:true,data:[{componentId:'reviewSummaryPC',body:[{variable:'review_new_cnt',value:'--'}]}]}),false);
+});
+
+test('overview retries when the review component is missing and keeps the recovered metrics',async()=>{
+  const missing={code:200,success:true,data:[{componentId:'trafficSummaryLineTrade',body:[{variable:'view_uv',value:'10'}]}]};
+  const good={code:200,success:true,data:[
+    {componentId:'trafficSummaryLineTrade',body:[{variable:'view_uv',value:'10'}]},
+    {componentId:'reviewSummaryPC',body:[{variable:'review_new_cnt',value:'3'},{variable:'bad_review_new_cnt',value:'1'},{variable:'bad_review_reply_rate',value:'100%'}]}
+  ]};
+  const r=await sync({status:200,businessCode:200,overviewSequence:[missing,good],date:'2026-11-03'});
+  assert.equal(r.result.success,true);
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,4);
+  for(const item of r.saved){
+    assert.equal(item.row.new_reviews,3);
+    assert.equal(item.row.new_bad_reviews,1);
+    assert.equal(item.row.bad_reply_rate,1);
+  }
+});
+
+test('overview placeholder reviews are omitted so preserveMissing keeps existing values',async()=>{
+  const overviewData={code:200,success:true,data:[
+    {componentId:'trafficSummaryLineTrade',body:[{variable:'view_uv',value:'10'}]},
+    {componentId:'reviewSummaryPC',body:[
+      {variable:'review_new_cnt',value:'--'},
+      {variable:'bad_review_new_cnt',value:'--'},
+      {variable:'bad_review_reply_rate',value:'--'}
+    ]}
+  ]};
+  const r=await sync({status:200,businessCode:200,overviewData,date:'2026-11-03'});
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/mda/v5/overview')).length,2);
+  for(const item of r.saved){
+    assert.equal(Object.hasOwn(item.row,'new_reviews'),false);
+    assert.equal(Object.hasOwn(item.row,'new_bad_reviews'),false);
+    assert.equal(Object.hasOwn(item.row,'bad_reply_rate'),false);
+  }
+});
+
+test('yesterday review stats retry once after a transient failure',async()=>{
+  const statsSequence=[
+    {status:500,response:{}},
+    {status:200,response:{code:200,success:true,data:{newReviewCount:4,newGoodReviewCount:3,newBadReviewCount:1,badReviewReplyPercent:'50%'}}}
+  ];
+  const r=await sync({date:'2026-11-08',statsSequence});
+  assert.equal(r.result.success,true);
+  assert.equal(r.requests.filter(request=>request.url.startsWith('/gateway/merchant/review/recentStats?')).length,4);
+  for(const item of r.saved){
+    assert.equal(item.row.new_reviews,4);
+    assert.equal(item.row.new_good_reviews,3);
+    assert.equal(item.row.new_bad_reviews,1);
+    assert.equal(item.row.bad_reply_rate,0.5);
+  }
 });
 
 test('new and old customer metrics are saved per platform and permission failures are ignored', async () => {

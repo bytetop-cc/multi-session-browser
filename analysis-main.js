@@ -1,17 +1,16 @@
 const path = require('path')
 const { createAnalysisService } = require('./analysis-service')
-function registerAnalysis({ app, db, ipcMain, BrowserWindow, safeStorage, metricService, settingService }) {
-  const service = createAnalysisService({ db, safeStorage })
+function registerAnalysis({ app, db, ipcMain, BrowserWindow, metricService, settingService }) {
+  const service = createAnalysisService({ db })
   let window = null
   ipcMain.handle('open-analysis', (event, options = {}) => {
-    const context={shopName:options.shopName||'',configure:!!options.configure}
+    const context = { shopName: options.shopName || '' }
     if (window && !window.isDestroyed()) {
-      window.show();window.focus();window.webContents.send('analysis-context',context);return
+      window.show(); window.focus(); window.webContents.send('analysis-context', context); return
     }
-    window = new BrowserWindow({ width:1440,height:960,minWidth:960,minHeight:680,title:'AI 经营分析',
-      webPreferences:{ nodeIntegration:true,contextIsolation:false } })
-    window.loadFile(path.join(__dirname,'analysis.html'),{query:{...(context.shopName?{shop:context.shopName}:{}),...(context.configure?{configure:'1'}:{})}} )
-    if(context.configure)window.webContents.once('did-finish-load',()=>window?.webContents.send('analysis-context',context))
+    window = new BrowserWindow({ width:1440, height:960, minWidth:960, minHeight:680, title:'经营分析',
+      webPreferences:{ nodeIntegration:true, contextIsolation:false } })
+    window.loadFile(path.join(__dirname,'analysis.html'), { query: context.shopName ? { shop: context.shopName } : {} })
     window.on('closed',()=>{window=null})
   })
   require('./analysis-excel').registerAnalysisExcel({ipcMain,dialog:require('electron').dialog,getWindow:()=>window})
@@ -33,9 +32,6 @@ function registerAnalysis({ app, db, ipcMain, BrowserWindow, safeStorage, metric
       }
       return [...unique.values()]
     },
-    'analysis-config':()=>service.config(),
-    'analysis-save-config':args=>service.saveConfig(args),
-    'analysis-default-prompt':()=>service.defaultPrompt,
     'analysis-report':args=>{if(!args?.shopName)throw Error('请选择单个门店');return service.report({shopName:args.shopName,mode:args.mode,anchor:args.anchor})},
     'analysis-comparison':args=>service.comparison(args||{}),
     'analysis-history':id=>service.history(id),

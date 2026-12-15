@@ -7,7 +7,7 @@ import { FunnelChart, LineChart, BarChart, PieChart } from 'echarts/charts';
 import { GridComponent, TooltipComponent, LegendComponent, AriaComponent } from 'echarts/components';
 import { SVGRenderer } from 'echarts/renderers';
 import './report-ui.css';
-import {RobotOutlined,LoadingOutlined} from '@ant-design/icons';
+import {FileTextOutlined,LoadingOutlined} from '@ant-design/icons';
 import {latestPlatformMetrics} from './report-data';
 
 echarts.use([FunnelChart, LineChart, BarChart, PieChart, GridComponent, TooltipComponent, LegendComponent, AriaComponent, SVGRenderer]);
@@ -112,10 +112,10 @@ function Stores({records}) {
 function legacyMarkdown(text) {
   return text.replace(/^(一|二|三|四|五|六|七|八|九|十)[、．.][ \t]*(.+)$/gm,'## $1、$2');
 }
-function AIReport({text,status='empty'}) {
-  if(status!=='success')return <div className={`report-placeholder ${status==='running'?'report-running':''}`} role="status"><div className="report-placeholder-mark">{status==='running'?<LoadingOutlined/>:<RobotOutlined/>}</div><strong>{status==='running'?'正在整理经营报告':status==='failed'?'此次分析未完成':'经营分析报告'}</strong><p>{text}</p></div>;
+function AnalysisReport({text,status='empty'}) {
+  if(status!=='success')return <div className={`report-placeholder ${status==='running'?'report-running':''}`} role="status"><div className="report-placeholder-mark">{status==='running'?<LoadingOutlined/>:<FileTextOutlined/>}</div><strong>{status==='running'?'正在生成经营报告':status==='failed'?'此次分析未完成':'经营分析报告'}</strong><p>{text}</p></div>;
   return <article className="report-article"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{a:({children})=><span>{children}</span>,img:()=>null}}>{legacyMarkdown(text||'')}</ReactMarkdown></article>;
 }
 
 
-export { Chart, Details, Stores, Funnel, Trend, ReportTrend, AIReport };
+export { Chart, Details, Stores, Funnel, Trend, ReportTrend, AnalysisReport };
