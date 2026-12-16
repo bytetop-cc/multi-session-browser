@@ -9,6 +9,59 @@ function reviewContext(responses){
  return {run:(mode='good')=>context.executeReviewTask(tab,mode,1),notices,events};
 }
 test('error notice identifies tab, task and safe endpoint without query credentials',()=>{const notices=[];const report=createTaskErrorReporter({send:v=>notices.push(v)});report({id:'tab-2'},{task:'同步数据',endpoint:'/api/test?key=secret',message:'HTTP 503',date:'2026-11-04'});assert.equal(notices[0].endpoint,'/api/test');assert.equal(notices[0].tabId,'tab-2');report(null,{});assert.equal(notices.length,1)});
+function sharedGoodReplyContext({ failFirstPlatform1 = false } = {}) {
+ let shouldFail = failFirstPlatform1;
+ const notices = [], replyCalls = [];
+ const context = vm.createContext({
+  console: { log() {}, error() {}, warn() {} }, Buffer, taskAbortFlags: {},
+  shopService: { getAll: () => [{ id: 1, name: '测试店' }] },
+  templateService: { getAllWithShop: () => [{ shop_id: 1, content: '谢谢' }], reserveReplies: (_, count) => Array.from({ length: count }, () => '谢谢') },
+  mainWindow: { webContents: { send() {} } }, shouldAbort: () => false, sleep: async () => {},
+  reportTaskError: (tab, notice) => notices.push({ ...notice, tabId: tab.id }),
+  settingService: { get: () => null }, Notification: { isSupported: () => false }
+ });
+ vm.runInContext(main.slice(main.indexOf('async function executeReviewTask'), main.indexOf('// 差评监控\nipcMain.handle')), context);
+ const makeTab = id => ({ id, view: { webContents: { getURL: () => 'https://e.dianping.com', executeJavaScript: async code => {
+  new vm.Script(code);
+  if (code.includes('/gateway/merchant/general/shopinfo')) return [{ shopId: 1, shopName: '测试店' }];
+  if (code.includes('/gateway/merchant/review/list')) {
+   const platform = Number(/platform: (\d+),/.exec(code)?.[1]);
+   const ids = platform === 1 ? [101, 102] : [101];
+   return { reviewDetails: ids.map(reviewId => ({ reviewDetail: { reviewInfo: { reviewId, star: 5 }, replyList: [] } })), errors: [] };
+  }
+  if (code.includes('/review/app/reply/ajax/reviewreply')) {
+   const platformVal = Number(/const replyPlatform = (\d+) === 1/.exec(code)?.[1]);
+   const b64 = /const replies = JSON\.parse\(decodeUtf8Base64\("([^"]+)"\)\)/.exec(code)?.[1];
+   const ids = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')).map(r => r.reviewDetail.reviewInfo.reviewId);
+   replyCalls.push({ tabId: id, platformVal, reviewIds: ids });
+   const fail = platformVal === 1 && shouldFail;
+   if (fail) shouldFail = false;
+   return fail
+    ? { count: 0, debugLogs: ids.map(reviewId => ({ reviewId, success: false, status: 429, text: '{"code":429,"message":"请求过于频繁"}' })) }
+    : { count: ids.length, debugLogs: ids.map(reviewId => ({ reviewId, success: true, status: 200, text: '{"code":200}' })) };
+  }
+  throw new Error('unexpected script');
+ } } } });
+ return { makeTab, replyCalls, notices, run: tabs => Promise.all(tabs.map(tab => context.executeReviewTask(tab, 'good', 1))) };
+}
+test('parallel tabs reply to each shop/platform/review only once', async () => {
+ const ctx = sharedGoodReplyContext();
+ const [a, b] = await ctx.run([ctx.makeTab('tab-1'), ctx.makeTab('tab-2')]);
+ const replied = ctx.replyCalls.flatMap(call => call.reviewIds.map(reviewId => `${call.platformVal}:${reviewId}`)).sort();
+ assert.deepEqual(replied, ['1:101', '1:102', '2:101']);
+ assert.equal((a.count || 0) + (b.count || 0), 3);
+ assert.equal(ctx.notices.length, 0);
+});
+test('failed reply releases its claim so a later tab can retry, while successful ones stay claimed', async () => {
+ const ctx = sharedGoodReplyContext({ failFirstPlatform1: true });
+ const [first] = await ctx.run([ctx.makeTab('tab-1')]);
+ assert.equal(first.hasErrors, true);
+ assert.equal(first.count, 1);
+ const [second] = await ctx.run([ctx.makeTab('tab-2')]);
+ assert.equal(second.hasErrors, false);
+ assert.equal(second.count, 2);
+ assert.deepEqual(ctx.replyCalls.map(call => `${call.tabId}:${call.platformVal}`), ['tab-1:1', 'tab-1:2', 'tab-2:1']);
+});
 test('good-reply list failure reports its endpoint even when the injected script returns normally',async()=>{const ctx=reviewContext([[{shopId:1,shopName:'测试店'}],{reviewDetails:[],errors:['HTTP 503，服务暂不可用']},{reviewDetails:[],errors:[]}]);const result=await ctx.run();assert.equal(ctx.notices.length,1);assert.equal(ctx.notices[0].endpoint,'/gateway/merchant/review/list');assert.equal(result.hasErrors,true)});
 test('failed good reply includes reply endpoint and HTTP status; successful reply does not alert',async()=>{
  for(const failed of [true,false]){const ctx=reviewContext([[{shopId:1,shopName:'测试店'}],{reviewDetails:[{reviewDetail:{reviewInfo:{reviewId:1,star:5},replyList:[]}}]}, {count:failed?0:1,debugLogs:[{success:!failed,status:failed?429:200,text:JSON.stringify({code:failed?429:200,message:'请求过于频繁'})}]},{reviewDetails:[],errors:[]}]);const result=await ctx.run();assert.equal(ctx.notices.length,failed?1:0);if(failed){assert.equal(ctx.notices[0].endpoint,'/review/app/reply/ajax/reviewreply');assert.match(ctx.notices[0].message,/429/)}assert.equal(result.hasErrors,failed)}

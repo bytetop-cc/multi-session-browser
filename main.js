@@ -824,15 +824,28 @@ async function executeReviewTask(tab, mode, runId) {
             continue;
           }
 
-          mainWindow.webContents.send('task-progress-update', { tabId: tab.id, mode, text: `✍️ [${item.api.shopName}] 回复好评中...` });
-          console.log(`[${taskName}] 发现 [${displayName}] (${platformName}) 有 ${shopNeedReplyGoodReviews.length} 条未回复好评，开始执行 API 回复...`);
+          // 跨标签页共享占位：同一条好评（门店 + 平台 + 评论ID）只允许被处理一次。
+          // 占位与检查在同一个同步阶段完成，多标签页并行时只有一个能抢到。
+          const claimedReplies = [];
+          for (const detail of shopNeedReplyGoodReviews) {
+            const reviewId = detail.reviewDetail?.reviewInfo?.reviewId;
+            if (!reviewId) continue;
+            const claimKey = claimGoodReply(shopId, platformVal, reviewId);
+            if (claimKey) claimedReplies.push({ detail, claimKey });
+          }
+          if (claimedReplies.length === 0) {
+            console.log(`[${taskName}] [${displayName}] (${platformName}) 未回复好评均已被其他标签页占用，跳过重复回复`);
+            continue;
+          }
+          const pendingGoodReviews = claimedReplies.map(entry => entry.detail);
+          const claimedKeys = claimedReplies.map(entry => entry.claimKey);
 
-          const repliesBase64 = Buffer.from(JSON.stringify(shopNeedReplyGoodReviews)).toString('base64');
+          mainWindow.webContents.send('task-progress-update', { tabId: tab.id, mode, text: `✍️ [${item.api.shopName}] 回复好评中...` });
+          console.log(`[${taskName}] 发现 [${displayName}] (${platformName}) 有 ${pendingGoodReviews.length} 条未回复好评，开始执行 API 回复...`);
+
+          const repliesBase64 = Buffer.from(JSON.stringify(pendingGoodReviews)).toString('base64');
           // 发送前保存最后使用的文案，后续任务和两平台共用当前门店的记录。
-          const replyContents = templateService.reserveReplies(
-            item.cfg.id,
-            shopNeedReplyGoodReviews.filter(d => d.reviewDetail?.reviewInfo?.reviewId).length
-          );
+          const replyContents = templateService.reserveReplies(item.cfg.id, pendingGoodReviews.length);
           const templatesBase64 = Buffer.from(JSON.stringify(replyContents)).toString('base64');
 
           currentEndpoint='/review/app/reply/ajax/reviewreply';
@@ -902,6 +915,19 @@ async function executeReviewTask(tab, mode, runId) {
               return { count: successCount, debugLogs };
             })()
           `).catch(e => { console.log('好评自动回复异常:', e.message); return { count: 0, error: e.message }; });
+
+          // 回复失败的评价释放占位，允许后续任务重试；成功的占位保留到过期，避免列表尚未刷新时被重复回复。
+          if (replyResult?.error) {
+            claimedKeys.forEach(releaseGoodReplyClaim);
+          } else {
+            for (const log of replyResult?.debugLogs || []) {
+              if (log.success) continue;
+              const failedKey = claimedReplies.find(entry =>
+                String(entry.detail.reviewDetail.reviewInfo.reviewId) === String(log.reviewId)
+              )?.claimKey;
+              releaseGoodReplyClaim(failedKey);
+            }
+          }
 
           if(replyResult?.error)reportError(currentEndpoint,`[${displayName} · ${platformName}] ${replyResult.error}`);
           const failedReplies=(replyResult?.debugLogs||[]).filter(log=>!log.success);
@@ -1025,6 +1051,26 @@ async function executeReviewTask(tab, mode, runId) {
     });
     return { hasErrors:true, message: '执行失败: ' + e.message };
   }
+}
+
+// 跨标签页/任务共享的好评回复占位：key = `shopId:platform:reviewId`
+// 同一条好评在有效期内只允许一个任务流发起回复，防止多标签并行时重复回复。
+const goodReplyClaims = new Map()
+const GOOD_REPLY_CLAIM_TTL = 30 * 60 * 1000
+
+function claimGoodReply(shopId, platformVal, reviewId) {
+  const now = Date.now()
+  for (const [key, claimedAt] of goodReplyClaims) {
+    if (now - claimedAt > GOOD_REPLY_CLAIM_TTL) goodReplyClaims.delete(key)
+  }
+  const key = `${shopId}:${platformVal}:${reviewId}`
+  if (goodReplyClaims.has(key)) return null
+  goodReplyClaims.set(key, now)
+  return key
+}
+
+function releaseGoodReplyClaim(key) {
+  if (key) goodReplyClaims.delete(key)
 }
 
 // 差评监控
