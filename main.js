@@ -515,6 +515,12 @@ function shouldAbort(mode, runId) {
 ipcMain.handle('start-task-run', (event, mode) => {
   activeRunIds[mode]++
   taskAbortFlags[mode] = false
+  if (mode === 'good') {
+    // 新批次开始时清理旧批次的占位状态，避免内存累积。
+    for (const runId of goodReplyClaimsByRun.keys()) {
+      if (runId !== activeRunIds[mode]) goodReplyClaimsByRun.delete(runId)
+    }
+  }
   return activeRunIds[mode]
 })
 
@@ -824,13 +830,13 @@ async function executeReviewTask(tab, mode, runId) {
             continue;
           }
 
-          // 跨标签页共享占位：同一条好评（门店 + 平台 + 评论ID）只允许被处理一次。
+          // 本批次跨标签页共享占位：同一条好评（门店 + 平台 + 评论ID）只允许被处理一次。
           // 占位与检查在同一个同步阶段完成，多标签页并行时只有一个能抢到。
           const claimedReplies = [];
           for (const detail of shopNeedReplyGoodReviews) {
             const reviewId = detail.reviewDetail?.reviewInfo?.reviewId;
             if (!reviewId) continue;
-            const claimKey = claimGoodReply(shopId, platformVal, reviewId);
+            const claimKey = claimGoodReply(runId, shopId, platformVal, reviewId);
             if (claimKey) claimedReplies.push({ detail, claimKey });
           }
           if (claimedReplies.length === 0) {
@@ -916,16 +922,16 @@ async function executeReviewTask(tab, mode, runId) {
             })()
           `).catch(e => { console.log('好评自动回复异常:', e.message); return { count: 0, error: e.message }; });
 
-          // 回复失败的评价释放占位，允许后续任务重试；成功的占位保留到过期，避免列表尚未刷新时被重复回复。
+          // 回复失败的评价释放占位，允许本批次内后续标签页重试；成功的占位保留到本批次结束。
           if (replyResult?.error) {
-            claimedKeys.forEach(releaseGoodReplyClaim);
+            claimedKeys.forEach(key => releaseGoodReplyClaim(runId, key));
           } else {
             for (const log of replyResult?.debugLogs || []) {
               if (log.success) continue;
               const failedKey = claimedReplies.find(entry =>
                 String(entry.detail.reviewDetail.reviewInfo.reviewId) === String(log.reviewId)
               )?.claimKey;
-              releaseGoodReplyClaim(failedKey);
+              releaseGoodReplyClaim(runId, failedKey);
             }
           }
 
@@ -1053,24 +1059,26 @@ async function executeReviewTask(tab, mode, runId) {
   }
 }
 
-// 跨标签页/任务共享的好评回复占位：key = `shopId:platform:reviewId`
-// 同一条好评在有效期内只允许一个任务流发起回复，防止多标签并行时重复回复。
-const goodReplyClaims = new Map()
-const GOOD_REPLY_CLAIM_TTL = 30 * 60 * 1000
+// 按任务执行批次（runId）隔离的好评回复占位：key = `shopId:platform:reviewId`
+// 同一批次内所有标签页共享，同一条好评只允许被处理一次；新批次开始后旧批次状态自动清理。
+const goodReplyClaimsByRun = new Map()
 
-function claimGoodReply(shopId, platformVal, reviewId) {
-  const now = Date.now()
-  for (const [key, claimedAt] of goodReplyClaims) {
-    if (now - claimedAt > GOOD_REPLY_CLAIM_TTL) goodReplyClaims.delete(key)
+function claimGoodReply(runId, shopId, platformVal, reviewId) {
+  let claims = goodReplyClaimsByRun.get(runId)
+  if (!claims) {
+    claims = new Map()
+    goodReplyClaimsByRun.set(runId, claims)
   }
   const key = `${shopId}:${platformVal}:${reviewId}`
-  if (goodReplyClaims.has(key)) return null
-  goodReplyClaims.set(key, now)
+  if (claims.has(key)) return null
+  claims.set(key, Date.now())
   return key
 }
 
-function releaseGoodReplyClaim(key) {
-  if (key) goodReplyClaims.delete(key)
+function releaseGoodReplyClaim(runId, key) {
+  if (!key) return
+  const claims = goodReplyClaimsByRun.get(runId)
+  if (claims) claims.delete(key)
 }
 
 // 差评监控

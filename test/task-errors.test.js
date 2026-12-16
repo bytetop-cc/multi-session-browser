@@ -42,7 +42,7 @@ function sharedGoodReplyContext({ failFirstPlatform1 = false } = {}) {
   }
   throw new Error('unexpected script');
  } } } });
- return { makeTab, replyCalls, notices, run: tabs => Promise.all(tabs.map(tab => context.executeReviewTask(tab, 'good', 1))) };
+ return { makeTab, replyCalls, notices, run: (tabs, runId = 1) => Promise.all(tabs.map(tab => context.executeReviewTask(tab, 'good', runId))) };
 }
 test('parallel tabs reply to each shop/platform/review only once', async () => {
  const ctx = sharedGoodReplyContext();
@@ -50,6 +50,13 @@ test('parallel tabs reply to each shop/platform/review only once', async () => {
  const replied = ctx.replyCalls.flatMap(call => call.reviewIds.map(reviewId => `${call.platformVal}:${reviewId}`)).sort();
  assert.deepEqual(replied, ['1:101', '1:102', '2:101']);
  assert.equal((a.count || 0) + (b.count || 0), 3);
+ assert.equal(ctx.notices.length, 0);
+});
+test('claims are isolated per task run batch', async () => {
+ const ctx = sharedGoodReplyContext();
+ await ctx.run([ctx.makeTab('tab-1')], 1);
+ await ctx.run([ctx.makeTab('tab-2')], 2);
+ assert.equal(ctx.replyCalls.flatMap(call => call.reviewIds).length, 6);
  assert.equal(ctx.notices.length, 0);
 });
 test('failed reply releases its claim so a later tab can retry, while successful ones stay claimed', async () => {
